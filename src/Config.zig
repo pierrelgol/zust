@@ -49,6 +49,11 @@ const Setting = enum {
 
 pub fn read(arena: mem.Allocator, io: Io, environment: *const process.Environ.Map, maybe_path: ?[]const u8) !Args {
     if (maybe_path) |path| {
+        if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".toml")) {
+            log.warn("ignoring config file {s}: it does not end with .toml", .{path});
+            return .empty;
+        }
+
         const text = input.readText(arena, io, path) catch |err| {
             log.warn("cannot read config file {s}: {t}", .{ path, err });
             return .empty;
@@ -85,6 +90,7 @@ pub fn read(arena: mem.Allocator, io: Io, environment: *const process.Environ.Ma
 pub fn parse(arena: mem.Allocator, text: []const u8) Error!Args {
     var args: Args = .empty;
     var config: Config = .{ .arena = arena, .text = text, .index = 0 };
+    var given: std.EnumSet(Setting) = .empty;
 
     while (config.skipToNextKey()) {
         if (config.peek() == '[') {
@@ -104,6 +110,11 @@ pub fn parse(arena: mem.Allocator, text: []const u8) Error!Args {
             continue;
         };
 
+        if (given.contains(setting)) {
+            return error.InvalidConfig;
+        }
+
+        given.insert(setting);
         try config.expect('=');
         config.skipSpaces();
         try config.apply(&args, setting);
@@ -172,7 +183,13 @@ fn parseInteger(config: *Config) Error!u64 {
         config.index += 1;
     }
 
-    return std.fmt.parseInt(u64, try config.takeWord(), 0) catch return error.InvalidConfig;
+    const word = try config.takeWord();
+
+    if (word.len > 1 and word[0] == '0' and std.ascii.isDigit(word[1])) {
+        return error.InvalidConfig;
+    }
+
+    return std.fmt.parseInt(u64, word, 0) catch return error.InvalidConfig;
 }
 
 fn parseList(config: *Config) Error!Args.StringList {
@@ -418,7 +435,7 @@ test "invalid settings are rejected" {
     var arena_allocator: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_allocator.deinit();
 
-    for ([_][]const u8{ "depth", "depth = ", "depth = \"3\"", "dim = 1", "dim = +true", "collapse = [\"a\"", "min-size = \"a", "dim = true false" }) |text| {
+    for ([_][]const u8{ "depth", "depth = ", "depth = \"3\"", "dim = 1", "dim = +true", "collapse = [\"a\"", "min-size = \"a", "dim = true false", "depth = 03", "dim = true\ndim = true" }) |text| {
         try std.testing.expectError(error.InvalidConfig, parse(arena_allocator.allocator(), text));
     }
 }

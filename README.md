@@ -74,10 +74,7 @@ Linux on ext4, 20 ARM cores:
 | `zust -t /usr`          | 248 000 | 466  | 31   |
 | `zust -j /usr`          | 248 000 | 843  | 169  |
 | `zust -L /usr`          | 248 000 | 212  | 87   |
-| `zust -e '\.py$' /usr`  | 248 000 | 50   | 32   |
-
-A regex with long bounded repetitions, like `[^/]{0,40}[aeiou].{20}`, is still slower than in
-dust: 220 against 137 on `/opt/homebrew`.
+| `zust -e '\.py$' /usr`  | 248 000 | 54   | 29   |
 
 ## How it works
 
@@ -95,9 +92,8 @@ the files with several hard links.
 
 - One thread per core by default.
 - Warnings and errors are worded differently.
-- Regexes do not support `\p{..}`, `&&`, `--` or `~~`, and `\d` only matches 0 to 9.
-- With `-L -s`, a directory reached through several links is counted once.
-- With `-f -m`, a directory shows the sum of its files, where dust shows the maximum.
+- Regexes do not support Unicode classes such as `\p{Greek}`. They are rejected with an error.
+- With `-L -s`, a link that leads back to one of its parents is not followed again.
 - When dust picks a random order, for example for the same file given in two paths, zust
   always picks the same one.
 

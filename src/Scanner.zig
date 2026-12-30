@@ -201,7 +201,7 @@ pub fn isKnownEmpty(scanner: *const Scanner, directory: *const Node) bool {
         return false;
     }
 
-    if (options.selection == .files or options.groups_types) {
+    if (options.selection.skipsParents() or options.groups_types) {
         return false;
     }
 
@@ -215,13 +215,14 @@ pub fn isKnownEmpty(scanner: *const Scanner, directory: *const Node) bool {
 }
 
 pub fn tracksVisits(scanner: *const Scanner, device: u64) bool {
-    return scanner.options.dereference_links or scanner.options.mounts.isRepeated(device);
+    const options = &scanner.options;
+    return !options.counts_every_link and (options.dereference_links or options.mounts.isRepeated(device));
 }
 
 pub fn recordsDirectories(scanner: *const Scanner) bool {
-    return scanner.options.dereference_links or
-        scanner.options.mounts.repeats_subvolumes or
-        scanner.options.mounts.repeated_devices.count() > 0;
+    const options = &scanner.options;
+    const has_repeats = options.dereference_links or options.mounts.repeats_subvolumes or options.mounts.repeated_devices.count() > 0;
+    return has_repeats and !options.counts_every_link;
 }
 
 pub fn isFirstVisit(scanner: *Scanner, directory: *Node) !bool {
@@ -332,7 +333,7 @@ fn collect(scanner: *Scanner, arena: mem.Allocator, root_nodes: []const *Node) !
         labels = try labelRoots(arena, root_nodes);
     }
 
-    if (options.selection == .files) {
+    if (options.selection.skipsParents()) {
         return .{ .root = try buildFlatLine(arena, root, largest, &labels), .problems = problems };
     }
 
@@ -587,7 +588,7 @@ fn creditLinks(scanner: *Scanner, arena: mem.Allocator, links: []*Node, displaye
         const is_repeated = index > 0 and links[index - 1].inode == link.inode and links[index - 1].device == link.device;
 
         if (is_repeated and !options.counts_every_link) {
-            if (options.selection == .files) {
+            if (options.selection.skipsParents()) {
                 parent.removeChild();
                 try emptied.append(arena, parent);
             }
@@ -653,10 +654,13 @@ pub fn isDisplayable(scanner: *const Scanner, node: *const Node) bool {
         return false;
     }
 
+    const passes_as_directory = node.refers_to == .directory or node.depth <= 2;
+
     const is_selected = switch (options.selection) {
         .everything => true,
-        .directories => node.refers_to == .directory or node.depth <= 2,
+        .directories => passes_as_directory,
         .files => !node.hasChildren(),
+        .childless_directories => passes_as_directory and !node.hasChildren(),
     };
 
     if (!is_selected) {

@@ -90,7 +90,7 @@ pub fn next(listing: *LinuxListing) error{Unreadable}!?Entry {
         }
 
         return Entry.read(listing.descriptor, name, false, listing.measure) catch |err| {
-            if (err == error.Unreadable and listing.measure == .count and record.type != linux.DT.DIR) {
+            if (err == error.Unreadable and listing.measure.isCount() and record.type != linux.DT.DIR) {
                 return listing.countUnreadable(record, name);
             }
 

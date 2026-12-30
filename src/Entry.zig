@@ -27,19 +27,24 @@ pub const Measure = enum {
     allocated,
     length,
     count,
+    largest_count,
     accessed,
     changed,
     modified,
 
-    pub fn isTime(measure: Measure) bool {
+    pub fn isCount(measure: Measure) bool {
+        return measure == .count or measure == .largest_count;
+    }
+
+    pub fn keepsLargest(measure: Measure) bool {
         return switch (measure) {
             .allocated, .length, .count => false,
-            .accessed, .changed, .modified => true,
+            .largest_count, .accessed, .changed, .modified => true,
         };
     }
 
     pub fn combine(measure: Measure, left: u64, right: u64) u64 {
-        if (measure.isTime()) {
+        if (measure.keepsLargest()) {
             return @max(left, right);
         }
 
@@ -49,7 +54,7 @@ pub const Measure = enum {
     pub fn pick(measure: Measure, kind: Kind, size: u64, times: Times) u64 {
         return switch (measure) {
             .allocated, .length => size,
-            .count => @intFromBool(kind == .file),
+            .count, .largest_count => @intFromBool(kind == .file),
             .accessed => @abs(times.accessed),
             .changed => @abs(times.changed),
             .modified => @abs(times.modified),

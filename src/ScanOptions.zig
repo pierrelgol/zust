@@ -39,7 +39,16 @@ collapsed_names: Scanner.Names,
 firmlink_targets: Scanner.Identity.Set,
 mounts: Mounts,
 
-pub const Selection = enum { everything, directories, files };
+pub const Selection = enum {
+    everything,
+    directories,
+    files,
+    childless_directories,
+
+    pub fn skipsParents(selection: Selection) bool {
+        return selection == .files or selection == .childless_directories;
+    }
+};
 
 const Ignored = struct {
     names: Scanner.Names,
@@ -97,6 +106,10 @@ fn findMinimumSize(args: Args) ?u64 {
 }
 
 fn selectionFrom(args: Args) Selection {
+    if (args.only_dir and args.only_file) {
+        return .childless_directories;
+    }
+
     if (args.only_dir) {
         return .directories;
     }

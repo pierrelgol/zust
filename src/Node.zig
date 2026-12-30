@@ -53,7 +53,7 @@ pub fn attach(node: *Node, parent: *Node) void {
 }
 
 pub fn absorb(node: *Node, size: u64, measure: Entry.Measure) void {
-    if (measure.isTime()) {
+    if (measure.keepsLargest()) {
         _ = node.size.fetchMax(size, .monotonic);
     } else {
         _ = node.size.fetchAdd(size, .monotonic);

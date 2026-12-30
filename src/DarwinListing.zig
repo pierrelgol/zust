@@ -53,7 +53,7 @@ pub fn init(
         .device = device,
         .buffer = buffer,
         .measure = measure,
-        .reads_times = reads_times or measure.isTime(),
+        .reads_times = reads_times or measure.keepsLargest(),
         .remaining_entries = 0,
         .offset = 0,
         .failed_entries = 0,

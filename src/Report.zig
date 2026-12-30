@@ -121,7 +121,7 @@ fn writeJsonLine(arena: mem.Allocator, stringify: *std.json.Stringify, line: Lin
     try stringify.beginObject();
     try stringify.objectField("size");
 
-    if (options.measure == .count) {
+    if (options.measure.isCount()) {
         try stringify.write(try mem.print(&buffer, "{d}", .{line.size}));
     } else {
         try stringify.write(try formatSize(&buffer, line.size, options.maybe_output_format));
@@ -220,13 +220,13 @@ fn writeLine(report: *Report, line: Line, position: Position, bar: []const Cell)
     try report.writeSize(line, position.is_largest);
     try writer.print(" {s}{s}", .{ report.prefix.items, report.branch(position.is_last, line.children.len > 0) });
 
-    if (!report.options.measure.isTime()) {
+    if (!report.options.measure.keepsLargest()) {
         try writer.writeByte(' ');
     }
 
     try report.writeName(line, branch_width + position.level * level_width);
 
-    if (bar.len > 0 and !report.options.measure.isTime()) {
+    if (bar.len > 0 and !report.options.measure.keepsLargest()) {
         try report.writeBar(bar);
         try report.writePercent(line);
     }
@@ -484,7 +484,7 @@ fn codepointWidth(codepoint: u21) usize {
 fn formatMeasure(report: *const Report, buffer: []u8, size: u64) ![]const u8 {
     return switch (report.options.measure) {
         .allocated, .length => formatSize(buffer, size, report.options.maybe_output_format),
-        .count => formatCount(buffer, size),
+        .count, .largest_count => formatCount(buffer, size),
         .accessed, .changed, .modified => clock.format(buffer, size),
     };
 }

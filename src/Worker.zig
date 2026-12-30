@@ -79,7 +79,7 @@ pub fn addRoot(worker: *Worker, given_root: Entry) !*Node {
     const total = worker.scanner.total;
     var root = given_root;
 
-    if (options.measure == .count or !try worker.passesFilter(total, root)) {
+    if (options.measure.isCount() or !try worker.passesFilter(total, root)) {
         root.size = 0;
     }
 
@@ -359,7 +359,7 @@ fn visit(worker: *Worker, descriptor: std.c.fd_t, directory: *Node, listed_entry
     const is_filtered_out = options.filter.isActive() and !try worker.passesFilter(directory, entry);
     const is_hidden_link = is_filtered_out and entry.kind == .symbolic_link and options.filter.hasPatterns();
 
-    if (is_hidden_link and options.selection != .files) {
+    if (is_hidden_link and !options.selection.skipsParents()) {
         return 0;
     }
 
@@ -388,7 +388,7 @@ fn visit(worker: *Worker, descriptor: std.c.fd_t, directory: *Node, listed_entry
             try worker.reportMissing(directory, entry.name);
         }
 
-        if (options.measure == .count) {
+        if (options.measure.isCount()) {
             entry.size = 0;
         }
     }
@@ -398,6 +398,10 @@ fn visit(worker: *Worker, descriptor: std.c.fd_t, directory: *Node, listed_entry
 
 fn visitDirectory(worker: *Worker, parent: *Node, entry: Entry, refers_to: Entry.Kind) !void {
     const node = try worker.createNode(parent, entry, refers_to);
+    if (worker.repeatsAncestor(node)) {
+        return;
+    }
+
     parent.addChild();
 
     if (try worker.record(node)) {
@@ -405,8 +409,28 @@ fn visitDirectory(worker: *Worker, parent: *Node, entry: Entry, refers_to: Entry
     }
 }
 
+fn repeatsAncestor(worker: *const Worker, node: *const Node) bool {
+    const options = &worker.scanner.options;
+
+    if (!options.dereference_links or !options.counts_every_link) {
+        return false;
+    }
+
+    var maybe_ancestor = node.maybe_parent;
+
+    while (maybe_ancestor) |ancestor| {
+        if (ancestor.inode == node.inode and ancestor.device == node.device) {
+            return true;
+        }
+
+        maybe_ancestor = ancestor.maybe_parent;
+    }
+
+    return false;
+}
+
 fn visitFile(worker: *Worker, directory: *Node, entry: Entry, refers_to: Entry.Kind) !u64 {
-    if (worker.scanner.options.selection == .files) {
+    if (worker.scanner.options.selection.skipsParents()) {
         directory.addChild();
     }
 
@@ -450,7 +474,8 @@ pub fn passesPatterns(worker: *Worker, directory: *const Node, name: []const u8)
 }
 
 fn referredKind(descriptor: std.c.fd_t, entry: Entry, options: *const ScanOptions) Entry.Kind {
-    const needs_target = options.selection == .directories or options.groups_types or options.filter.isActive();
+    const selects_directories = options.selection == .directories or options.selection == .childless_directories;
+    const needs_target = selects_directories or options.groups_types or options.filter.isActive();
 
     if (entry.kind != .symbolic_link or !needs_target) {
         return entry.kind;

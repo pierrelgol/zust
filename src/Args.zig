@@ -406,6 +406,10 @@ pub fn minimumSize(args: *const Args) !?u64 {
 }
 
 pub fn measure(args: *const Args) Entry.Measure {
+    if (args.filecount and args.maybe_filetime != null) {
+        return .largest_count;
+    }
+
     if (args.filecount) {
         return .count;
     }
