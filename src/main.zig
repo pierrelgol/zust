@@ -25,6 +25,7 @@ const rows_kept_free = 10;
 const wanted_open_files = 10240;
 const wanted_stack_size = 120 * 1024 * 1024;
 const usage_exit_code = 2;
+const stack_size_reason = "the walker no longer recurses, so a custom stack is unnecessary.";
 
 pub fn main(init: process.Init) !void {
     const arena = init.arena.allocator();
@@ -47,7 +48,7 @@ pub fn main(init: process.Init) !void {
     }
 
     if (args.has_stack_size) {
-        log.warn("--stack-size is ignored", .{});
+        std.debug.print("warning: --stack-size/-S is deprecated and ignored; {s}\n", .{stack_size_reason});
     }
 
     raiseLimit(.NOFILE, wanted_open_files);
@@ -159,7 +160,12 @@ fn findPaths(arena: mem.Allocator, io: Io, args: Args) ![]const []const u8 {
         }
 
         given = input.readPaths(arena, io, source, separator) catch |err| {
-            log.warn("cannot read paths from {s}: {t}, using the current directory", .{ source, err });
+            if (mem.eql(u8, source, "-")) {
+                std.debug.print("No files provided, defaulting to current directory\n", .{});
+            } else {
+                std.debug.print("Failed to read file: {s}\n", .{input.describe(err)});
+            }
+
             return &.{"."};
         };
     } else if (given.len == 0) {

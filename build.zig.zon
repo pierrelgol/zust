@@ -1,6 +1,6 @@
 .{
     .name = .zust,
-    .version = "0.1.2",
+    .version = "0.1.3",
     .fingerprint = 0x2486aa4ff8ea6b60,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

@@ -20,7 +20,22 @@ pub fn readText(arena: mem.Allocator, io: Io, path: []const u8) ![]const u8 {
 fn readAll(arena: mem.Allocator, io: Io, file: Io.File) ![]const u8 {
     var buffer: [16 * 1024]u8 = undefined;
     var reader = file.readerStreaming(io, &buffer);
-    return reader.interface.allocRemaining(arena, .limited(maximum_text_size));
+    return reader.interface.allocRemaining(arena, .limited(maximum_text_size)) catch |err| {
+        if (err == error.ReadFailed) {
+            return reader.err orelse err;
+        }
+
+        return err;
+    };
+}
+
+pub fn describe(err: anyerror) []const u8 {
+    return switch (err) {
+        error.FileNotFound => "No such file or directory (os error 2)",
+        error.AccessDenied => "Permission denied (os error 13)",
+        error.IsDir => "Is a directory (os error 21)",
+        else => @errorName(err),
+    };
 }
 
 pub fn readPaths(arena: mem.Allocator, io: Io, source: []const u8, separator: u8) ![][]const u8 {

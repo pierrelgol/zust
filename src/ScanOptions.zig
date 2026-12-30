@@ -99,8 +99,8 @@ pub fn init(arena: mem.Allocator, io: Io, args: Args, given_paths: []const []con
 }
 
 fn findMinimumSize(args: Args) ?u64 {
-    return args.minimumSize() catch |err| {
-        log.warn("ignoring --min-size: {t}", .{err});
+    return args.minimumSize() catch {
+        std.debug.print("Ignoring invalid min-size: {s}\n", .{args.maybe_min_size orelse unreachable});
         return null;
     };
 }
@@ -125,7 +125,7 @@ fn findFilter(arena: mem.Allocator, io: Io, args: Args) !Filter {
     var excluded = args.invert_filter;
 
     if (args.maybe_ignore_all_in_file) |path| {
-        const text = input.readText(arena, io, path) catch |err| process.fatal("cannot read {s}: {t}", .{ path, err });
+        const text = input.readText(arena, io, path) catch |err| stop("Failed to read file {s}: {s}\n", .{ path, input.describe(err) });
         try excluded.appendSlice(arena, try input.splitLines(arena, text));
     }
 
@@ -144,7 +144,7 @@ fn compilePatterns(arena: mem.Allocator, patterns: []const []const u8) ![]const 
     const compiled = try arena.alloc(Regex, patterns.len);
 
     for (patterns, compiled) |pattern, *regex| {
-        regex.* = Regex.compile(arena, pattern) catch |err| process.fatal("bad regex {s}: {t}", .{ pattern, err });
+        regex.* = Regex.compile(arena, pattern) catch stop("Ignoring bad value for regex {s}\n", .{pattern});
     }
 
     return compiled;
@@ -152,7 +152,12 @@ fn compilePatterns(arena: mem.Allocator, patterns: []const []const u8) ![]const 
 
 fn parseDays(maybe_text: ?[]const u8, midnight: i64) ?Filter.TimeRange {
     const text = maybe_text orelse return null;
-    return Filter.TimeRange.parse(text, midnight) catch process.fatal("invalid number of days: {s}", .{text});
+    return Filter.TimeRange.parse(text, midnight) catch stop("Invalid value for time filter: \"{s}\"\n", .{text});
+}
+
+fn stop(comptime format: []const u8, arguments: anytype) noreturn {
+    std.debug.print(format, arguments);
+    process.exit(1);
 }
 
 fn findIgnored(arena: mem.Allocator, args: Args, roots: []const Root) !Ignored {

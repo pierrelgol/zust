@@ -9,8 +9,6 @@ const input = @import("input.zig");
 
 const Config = @This();
 
-const log = std.log.scoped(.zust);
-
 arena: mem.Allocator,
 text: []const u8,
 index: usize,
@@ -49,18 +47,23 @@ const Setting = enum {
 
 pub fn read(arena: mem.Allocator, io: Io, environment: *const process.Environ.Map, maybe_path: ?[]const u8) !Args {
     if (maybe_path) |path| {
+        Io.Dir.cwd().access(io, path, .{}) catch {
+            std.debug.print("Config file \"{s}\" doesn't exists\n", .{path});
+            return .empty;
+        };
+
         if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".toml")) {
-            log.warn("ignoring config file {s}: it does not end with .toml", .{path});
+            std.debug.print("Ignoring invalid config file '{s}': don't know how to parse file\n", .{path});
             return .empty;
         }
 
         const text = input.readText(arena, io, path) catch |err| {
-            log.warn("cannot read config file {s}: {t}", .{ path, err });
+            std.debug.print("Ignoring invalid config file '{s}': {s}\n", .{ path, input.describe(err) });
             return .empty;
         };
 
-        return parse(arena, text) catch |err| {
-            log.warn("ignoring config file {s}: {t}", .{ path, err });
+        return parse(arena, text) catch {
+            std.debug.print("Ignoring invalid config file '{s}': couldn't parse TOML file\n", .{path});
             return .empty;
         };
     }

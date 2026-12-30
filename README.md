@@ -91,9 +91,10 @@ the files with several hard links.
 ## Differences from dust
 
 - One thread per core by default.
-- Warnings and errors are worded differently.
-- With `-L`, dust keeps going round links that lead back to one of their parents and may not
-  finish. zust skips those links.
+- Errors about wrong options or regexes are worded differently.
+- With `-L`, dust follows links that lead back to a parent until the system stops it. This can
+  take very long, and with `-s` the same files are counted many times. zust skips those links.
+- dust reports an error for paths longer than the system allows. zust reads them.
 - In a few cases dust's output changes from run to run, for example when two paths lead to the
   same file. zust always prints the same thing.
 
