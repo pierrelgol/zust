@@ -24,8 +24,10 @@ const log = std.log.scoped(.zust);
 const data_volume = "/System/Volumes/Data";
 const minimum_terminal_rows = 30;
 const default_terminal_columns = 80;
+const maximum_terminal_columns = 1 << 20;
 const rows_kept_free = 10;
 const wanted_open_files = 10240;
+const wanted_stack_size = 120 * 1024 * 1024;
 
 const maximum_text_size = 1 << 30;
 const usage_exit_code = 2;
@@ -40,14 +42,22 @@ pub fn main(init: process.Init) !void {
             .help => Args.usage,
             .version => "zust " ++ build_options.version ++ "\n",
         };
-        return Io.File.stdout().writeStreamingAll(io, text);
+        return Io.File.stdout().writeStreamingAll(io, text) catch |err| {
+            if (err == error.BrokenPipe) {
+                return;
+            }
+
+            return err;
+        };
     }
 
     if (args.has_stack_size) {
         log.warn("--stack-size is ignored", .{});
     }
 
-    raiseOpenFileLimit();
+    raiseLimit(.NOFILE, wanted_open_files);
+    raiseLimit(.STACK, wanted_stack_size);
+    _ = std.c.setlocale(.CTYPE, "en_US.UTF-8") orelse std.c.setlocale(.CTYPE, "C.UTF-8");
 
     const maybe_terminal = findTerminalSize();
     var missing: Args.StringList = .empty;
@@ -69,7 +79,7 @@ pub fn main(init: process.Init) !void {
     progress.end();
 
     try missing.appendSlice(arena, result.problems.missing.items);
-    try printProblems(arena, io, missing.items, result.problems, args.print_errors);
+    printProblems(arena, io, missing.items, result.problems, args.print_errors) catch |err| log.debug("problems not printed: {t}", .{err});
 
     if (result.root.children.len == 0 and missing.items.len > 0) {
         process.exit(1);
@@ -89,7 +99,7 @@ pub fn main(init: process.Init) !void {
     writeReport(arena, &stdout.interface, result.root, args.output_json, .{
         .measure = options.measure,
         .maybe_output_format = args.maybe_output_format,
-        .terminal_width = args.maybe_terminal_width orelse terminalColumns(maybe_terminal),
+        .terminal_width = @min(args.maybe_terminal_width orelse terminalColumns(maybe_terminal), maximum_terminal_columns),
         .maybe_colors = maybe_colors,
         .full_paths = args.full_paths,
         .largest_first = args.reverse,
@@ -109,7 +119,7 @@ pub fn main(init: process.Init) !void {
 
 fn writeReport(arena: mem.Allocator, writer: *Io.Writer, root: Line, output_json: bool, options: Report.Options) !void {
     if (output_json) {
-        try Report.writeJson(writer, root, options);
+        try Report.writeJson(arena, writer, root, options);
     } else {
         try Report.draw(arena, writer, root, options);
     }
@@ -184,14 +194,17 @@ fn readConfig(arena: mem.Allocator, io: Io, environment: *const process.Environ.
 }
 
 fn readText(arena: mem.Allocator, io: Io, path: []const u8) ![]const u8 {
-    var file: Io.File = .stdin();
-
-    if (!mem.eql(u8, path, "-")) {
-        file = try Io.Dir.cwd().openFile(io, path, .{});
+    if (mem.eql(u8, path, "-")) {
+        return readAll(arena, io, .stdin());
     }
 
+    const file = try Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
+    return readAll(arena, io, file);
+}
+
+fn readAll(arena: mem.Allocator, io: Io, file: Io.File) ![]const u8 {
     var buffer: [16 * 1024]u8 = undefined;
     var reader = file.readerStreaming(io, &buffer);
     return reader.interface.allocRemaining(arena, .limited(maximum_text_size));
@@ -244,7 +257,9 @@ fn readPaths(arena: mem.Allocator, io: Io, source: []const u8, separator: u8) ![
         }
     }
 
-    if (text.len == 0 and mem.eql(u8, source, "-")) {
+    const has_paths = given.items.len > 0 and (separator != 0 or mem.findNone(u8, text, "\x00") != null);
+
+    if ((text.len == 0 or !has_paths) and mem.eql(u8, source, "-")) {
         return error.EndOfStream;
     }
 
@@ -421,16 +436,21 @@ fn wantsColors(args: Args, environment: *const process.Environ.Map, maybe_termin
     return !args.no_colors and environment.get("NO_COLOR") == null and maybe_terminal != null;
 }
 
-fn raiseOpenFileLimit() void {
-    var limit = std.posix.getrlimit(.NOFILE) catch return;
-    limit.cur = @max(limit.cur, @min(limit.max, wanted_open_files));
-    std.posix.setrlimit(.NOFILE, limit) catch |err| log.debug("open file limit unchanged: {t}", .{err});
+fn raiseLimit(resource: std.posix.rlimit_resource, wanted: u64) void {
+    var limit = std.posix.getrlimit(resource) catch return;
+    limit.cur = @max(limit.cur, @min(limit.max, wanted));
+    std.posix.setrlimit(resource, limit) catch |err| log.debug("{t} limit unchanged: {t}", .{ resource, err });
 }
 
 fn findRoots(arena: mem.Allocator, given: []const []const u8, measure: Entry.Measure, missing: *Args.StringList) ![]const Root {
     var roots: std.ArrayList(Root) = .empty;
 
     for (given) |path| {
+        if (mem.findScalar(u8, path, 0) != null) {
+            try missing.append(arena, path);
+            continue;
+        }
+
         const path_z = try arena.dupeSentinel(u8, path, 0);
         const entry = Entry.read(std.c.AT.FDCWD, path_z, true, measure) catch
             Entry.read(std.c.AT.FDCWD, path_z, false, measure) catch {
@@ -560,7 +580,7 @@ fn findTerminalSize() ?std.posix.winsize {
     for ([_]std.c.fd_t{ std.c.STDOUT_FILENO, std.c.STDERR_FILENO, std.c.STDIN_FILENO }) |descriptor| {
         var size: std.posix.winsize = undefined;
 
-        if (std.c.ioctl(descriptor, std.c.T.IOCGWINSZ, &size) == 0 and size.col > 0) {
+        if (std.c.ioctl(descriptor, std.c.T.IOCGWINSZ, &size) == 0 and size.col > 0 and size.row > 0) {
             return size;
         }
     }

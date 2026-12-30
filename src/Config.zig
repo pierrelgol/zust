@@ -60,15 +60,21 @@ pub fn parse(arena: mem.Allocator, text: []const u8) Error!Args {
 
         const key = try config.parseKey();
         config.skipSpaces();
+
+        if (config.peek() == '.') {
+            try config.skipSetting();
+            continue;
+        }
+
+        const setting = std.meta.stringToEnum(Setting, key) orelse {
+            try config.skipSetting();
+            continue;
+        };
+
         try config.expect('=');
         config.skipSpaces();
-
-        if (std.meta.stringToEnum(Setting, key)) |setting| {
-            try apply(&args, setting, try config.parseValue());
-            try config.expectLineEnd();
-        } else {
-            config.skipLine();
-        }
+        try apply(&args, setting, try config.parseValue());
+        try config.expectLineEnd();
     }
 
     return args;
@@ -87,12 +93,12 @@ fn apply(args: *Args, setting: Setting, value: Value) Error!void {
         .@"screen-reader" => args.screen_reader = try booleanFrom(value),
         .@"ignore-hidden" => args.ignore_hidden = try booleanFrom(value),
         .@"limit-filesystem" => args.limit_filesystem = try booleanFrom(value),
-        .@"output-format" => args.maybe_output_format = Args.OutputFormat.parse(try textFrom(value)),
+        .@"output-format" => args.maybe_output_format = .parsePrefix(try textFrom(value)),
         .@"min-size" => args.maybe_min_size = try textFrom(value),
         .@"only-dir" => args.only_dir = try booleanFrom(value),
         .@"only-file" => args.only_file = try booleanFrom(value),
         .@"disable-progress" => args.no_progress = try booleanFrom(value),
-        .depth => args.depth = math.lossyCast(u32, try integerFrom(value)),
+        .depth => args.depth = Args.clampDepth(try integerFrom(value)),
         .@"bars-on-right" => args.bars_on_right = try booleanFrom(value),
         .threads => args.threads = math.lossyCast(u32, try integerFrom(value)),
         .@"output-json" => args.output_json = try booleanFrom(value),
@@ -200,6 +206,10 @@ fn parseText(config: *Config) Error![]const u8 {
         return error.InvalidConfig;
     }
 
+    if (mem.startsWith(u8, config.text[config.index..], &.{ quote, quote, quote })) {
+        return config.parseLongText(quote);
+    }
+
     config.index += 1;
     var text: std.ArrayList(u8) = .empty;
 
@@ -220,6 +230,57 @@ fn parseText(config: *Config) Error![]const u8 {
     }
 
     return error.InvalidConfig;
+}
+
+fn parseLongText(config: *Config, quote: u8) Error![]const u8 {
+    const delimiter = [_]u8{ quote, quote, quote };
+    config.index += delimiter.len;
+
+    if (config.peek() == '\n') {
+        config.index += 1;
+    }
+
+    var text: std.ArrayList(u8) = .empty;
+
+    while (!mem.startsWith(u8, config.text[config.index..], &delimiter)) {
+        const byte = config.take() orelse return error.InvalidConfig;
+
+        if (byte == '\\' and quote == '"') {
+            try config.parseEscape(&text);
+        } else {
+            try text.append(config.arena, byte);
+        }
+    }
+
+    config.index += delimiter.len;
+    return text.items;
+}
+
+fn skipSetting(config: *Config) Error!void {
+    var nesting: usize = 0;
+
+    while (config.peek()) |byte| {
+        switch (byte) {
+            '"', '\'' => _ = try config.parseText(),
+            '#' => config.skipLine(),
+            '[', '{' => {
+                nesting += 1;
+                config.index += 1;
+            },
+            ']', '}' => {
+                nesting -|= 1;
+                config.index += 1;
+            },
+            '\n' => {
+                if (nesting == 0) {
+                    return;
+                }
+
+                config.index += 1;
+            },
+            else => config.index += 1,
+        }
+    }
 }
 
 fn parseEscape(config: *Config, text: *std.ArrayList(u8)) Error!void {
@@ -330,6 +391,11 @@ test "settings reach the arguments" {
         \\depth=3 # levels
         \\"output-format" = "si"
         \\unknown = 1979-05-27
+        \\dotted.key = 1
+        \\other = [
+        \\  "]", { depth = 1 },
+        \\]
+        \\min-size = """1M"""
         \\ignore-directory = [
         \\  "a\tb", # tab
         \\  'c\d',
@@ -340,7 +406,11 @@ test "settings reach the arguments" {
     );
 
     try std.testing.expect(args.reverse and !args.dim);
+    try std.testing.expectEqual(.kilobyte, Args.OutputFormat.parsePrefix("Kbytes"));
+    try std.testing.expectEqual(.mebibyte, Args.OutputFormat.parsePrefix("mebibytes"));
+    try std.testing.expectEqual(null, Args.OutputFormat.parsePrefix("x"));
     try std.testing.expectEqual(3, args.depth);
+    try std.testing.expectEqualStrings("1M", args.maybe_min_size orelse "");
     try std.testing.expectEqual(.si, args.maybe_output_format);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "a\tb", "c\\d" }), args.ignore_directory.items);
 }

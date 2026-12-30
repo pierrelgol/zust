@@ -415,13 +415,17 @@ fn passesFilter(worker: *Worker, directory: *const Node, entry: Entry) !bool {
         return false;
     }
 
-    if (!filter.hasPatterns()) {
+    if (!filter.hasPatterns() or worker.scanner.tracksVisits(entry.device)) {
         return true;
     }
 
+    return worker.passesPatterns(directory, entry.name);
+}
+
+pub fn passesPatterns(worker: *Worker, directory: *const Node, name: []const u8) !bool {
     const arena = worker.arena.allocator();
-    const path = try directory.formatPath(arena, &worker.path_text, entry.name);
-    return filter.allowsPath(arena, &worker.regex_scratch, path);
+    const path = try directory.formatPath(arena, &worker.path_text, name);
+    return worker.scanner.options.filter.allowsPath(arena, &worker.regex_scratch, path);
 }
 
 fn referredKind(descriptor: std.c.fd_t, entry: Entry, options: *const Scanner.Options) Entry.Kind {

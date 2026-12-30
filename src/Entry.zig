@@ -43,7 +43,7 @@ pub const Measure = enum {
             return @max(left, right);
         }
 
-        return left + right;
+        return left +% right;
     }
 
     pub fn pick(measure: Measure, kind: Kind, size: u64, times: Times) u64 {

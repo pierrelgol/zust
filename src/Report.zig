@@ -62,6 +62,12 @@ const Cell = enum {
 const branch_width = 3;
 const level_width = 2;
 const percent_width = 7;
+const wide_width = 2;
+const zero_width_joiner = 0x200D;
+const first_symbol = 0x2190;
+const emoji_presentation = 0xFE0F;
+const first_skin_tone = 0x1F3FB;
+const last_skin_tone = 0x1F3FF;
 const red = "\x1b[31m";
 const grey = "\x1b[90m";
 const reset = "\x1b[0m";
@@ -69,8 +75,6 @@ const reset = "\x1b[0m";
 extern "c" fn wcwidth(c_int) c_int;
 
 pub fn draw(arena: mem.Allocator, writer: *Io.Writer, root: Line, options: Options) !void {
-    _ = std.c.setlocale(.CTYPE, "en_US.UTF-8") orelse std.c.setlocale(.CTYPE, "C.UTF-8");
-
     var report: Report = .{
         .arena = arena,
         .writer = writer,
@@ -105,13 +109,13 @@ pub fn draw(arena: mem.Allocator, writer: *Io.Writer, root: Line, options: Optio
     });
 }
 
-pub fn writeJson(writer: *Io.Writer, root: Line, options: Options) !void {
+pub fn writeJson(arena: mem.Allocator, writer: *Io.Writer, root: Line, options: Options) !void {
     var stringify: std.json.Stringify = .{ .writer = writer, .options = .{} };
-    try writeJsonLine(&stringify, root, options);
+    try writeJsonLine(arena, &stringify, root, options);
     try writer.writeByte('\n');
 }
 
-fn writeJsonLine(stringify: *std.json.Stringify, line: Line, options: Options) !void {
+fn writeJsonLine(arena: mem.Allocator, stringify: *std.json.Stringify, line: Line, options: Options) !void {
     var buffer: [32]u8 = undefined;
 
     try stringify.beginObject();
@@ -124,38 +128,20 @@ fn writeJsonLine(stringify: *std.json.Stringify, line: Line, options: Options) !
     }
 
     try stringify.objectField("name");
-    try stringify.beginWriteRaw();
-    try writeJsonText(stringify.writer, line.name);
-    stringify.endWriteRaw();
+    try stringify.write(try replaceInvalidText(arena, line.name));
     try stringify.objectField("children");
     try stringify.beginArray();
 
     for (line.children) |child| {
-        try writeJsonLine(stringify, child, options);
+        try writeJsonLine(arena, stringify, child, options);
     }
 
     try stringify.endArray();
     try stringify.endObject();
 }
 
-fn writeJsonText(writer: *Io.Writer, text: []const u8) !void {
-    var remaining = text;
-    try writer.writeByte('"');
-
-    while (remaining.len > 0) {
-        const length = validSequenceLength(remaining);
-
-        if (length == 0) {
-            try writer.writeAll("\u{FFFD}");
-            remaining = remaining[1..];
-            continue;
-        }
-
-        try std.json.Stringify.encodeJsonStringChars(remaining[0..length], .{}, writer);
-        remaining = remaining[length..];
-    }
-
-    try writer.writeByte('"');
+fn replaceInvalidText(arena: mem.Allocator, text: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(text)});
 }
 
 fn measureSizes(report: *Report, line: Line) !void {
@@ -310,7 +296,7 @@ fn writeBar(report: *Report, bar: []const Cell) !void {
 }
 
 fn writePercent(report: *Report, line: Line) !void {
-    const percent: u32 = @trunc(roundHalfToEven(@as(f32, report.shareOfRoot(line) * 100)));
+    const percent = math.lossyCast(u32, roundHalfToEven(@as(f32, report.shareOfRoot(line) * 100)));
     var buffer: [16]u8 = undefined;
     try report.writer.print("{s:>4}", .{try mem.print(&buffer, "{d}%", .{percent})});
 }
@@ -344,7 +330,7 @@ fn shareOfRoot(report: *const Report, line: Line) f32 {
 fn fillBar(report: *const Report, share: f32, position: Position) ![]const Cell {
     const bar = try report.arena.alloc(Cell, report.bar_width);
     const bar_width: f32 = @floatFromInt(report.bar_width);
-    const full_cells = @as(usize, @trunc(bar_width * share)) + 1;
+    const full_cells = math.lossyCast(usize, bar_width * share) +| 1;
 
     for (bar, position.parent_bar, 0..) |*cell, parent_cell, index| {
         if (index < full_cells) {
@@ -417,16 +403,10 @@ fn displayName(report: *const Report, line: Line) ![]const u8 {
 fn encodeName(arena: mem.Allocator, name: []const u8) ![]const u8 {
     var encoded: Io.Writer.Allocating = .init(arena);
     const writer = &encoded.writer;
-    var remaining = name;
+    var remaining = try replaceInvalidText(arena, name);
 
     while (remaining.len > 0) {
-        const length = validSequenceLength(remaining);
-
-        if (length == 0) {
-            try writer.writeAll("\u{FFFD}");
-            remaining = remaining[1..];
-            continue;
-        }
+        const length = std.unicode.utf8ByteSequenceLength(remaining[0]) catch unreachable;
 
         switch (remaining[0]) {
             0xC2 => try encodeLatinCodepoint(writer, remaining[0..length]),
@@ -452,25 +432,32 @@ fn encodeLatinCodepoint(writer: *Io.Writer, sequence: []const u8) !void {
     return writer.writeAll(sequence);
 }
 
-fn validSequenceLength(bytes: []const u8) usize {
-    const length = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return 0;
-
-    if (length > bytes.len or !std.unicode.utf8ValidateSlice(bytes[0..length])) {
-        return 0;
-    }
-
-    return length;
-}
-
 fn textWidth(text: []const u8) usize {
     var width: usize = 0;
+    var previous_width: usize = 0;
+    var previous_codepoint: u21 = 0;
     var codepoints = std.unicode.Utf8View.initUnchecked(text).iterator();
 
     while (codepoints.nextCodepoint()) |codepoint| {
-        width += codepointWidth(codepoint);
+        const added_width = widthInSequence(previous_codepoint, previous_width, codepoint);
+        width += added_width;
+        previous_width = added_width;
+        previous_codepoint = codepoint;
     }
 
     return width;
+}
+
+fn widthInSequence(previous_codepoint: u21, previous_width: usize, codepoint: u21) usize {
+    if (previous_codepoint == zero_width_joiner and codepoint >= first_symbol) {
+        return 0;
+    }
+
+    return switch (codepoint) {
+        emoji_presentation => @intFromBool(previous_width == 1),
+        first_skin_tone...last_skin_tone => wide_width - @min(previous_width, wide_width),
+        else => codepointWidth(codepoint),
+    };
 }
 
 fn truncateToWidth(text: []const u8, maximum_width: usize) []const u8 {
@@ -581,6 +568,14 @@ test "sizes are written like dust" {
     try std.testing.expectEqualStrings("23199M", try formatSize(&buffer, 23199117312, .megabyte));
 }
 
+test "emoji sequences take two columns" {
+    _ = std.c.setlocale(.CTYPE, "en_US.UTF-8") orelse std.c.setlocale(.CTYPE, "C.UTF-8");
+
+    for ([_][]const u8{ "❤️", "👍🏽", "👩‍💻", "🏳️‍🌈" }) |text| {
+        try std.testing.expectEqual(2, textWidth(text));
+    }
+}
+
 test "counts are grouped by thousands" {
     var buffer: [32]u8 = undefined;
 
@@ -593,6 +588,6 @@ test "control bytes in names never reach the terminal" {
     var arena_allocator: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_allocator.deinit();
 
-    const encoded = try encodeName(arena_allocator.allocator(), "a\x1b[31m\n\xff\\é\u{9b}\u{a9}");
-    try std.testing.expectEqualStrings("a\\x1B[31m\\n\u{FFFD}\\\\é\\x9B\u{a9}", encoded);
+    const encoded = try encodeName(arena_allocator.allocator(), "a\x1b[31m\n\xff\\é\u{9b}\u{a9}\xe6\x97");
+    try std.testing.expectEqualStrings("a\\x1B[31m\\n\u{FFFD}\\\\é\\x9B\u{a9}\u{FFFD}", encoded);
 }

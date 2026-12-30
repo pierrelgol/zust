@@ -140,13 +140,32 @@ pub fn scan(
 
     var group: Io.Group = .init;
 
-    for (scanner.workers) |*worker| {
-        try group.concurrent(io, Worker.run, .{worker});
+    for (scanner.workers, 0..) |*worker, started_count| {
+        group.concurrent(io, Worker.run, .{worker}) catch |err| {
+            if (started_count == 0) {
+                return err;
+            }
+
+            scanner.keepStarted(started_count);
+            break;
+        };
     }
 
     try group.await(io);
 
     return scanner.collect(arena, root_nodes);
+}
+
+fn keepStarted(scanner: *Scanner, started_count: usize) void {
+    scanner.mutex.lockUncancelable(scanner.io);
+    defer scanner.mutex.unlock(scanner.io);
+
+    scanner.workers = scanner.workers[0..started_count];
+
+    if (scanner.shared.items.len == 0 and scanner.idle_workers.load(.monotonic) == started_count) {
+        scanner.is_finished = true;
+        scanner.work_available.broadcast(scanner.io);
+    }
 }
 
 pub fn waitForShared(scanner: *Scanner) ?Work {
@@ -307,7 +326,7 @@ fn collect(scanner: *Scanner, arena: mem.Allocator, root_nodes: []const *Node) !
     }
 
     if (scanner.recordsDirectories()) {
-        try scanner.creditDirectories(arena, links.items, &displayed);
+        try scanner.creditDirectories(arena, &links, &displayed);
     }
 
     try scanner.creditLinks(arena, links.items, &displayed);
@@ -419,7 +438,7 @@ fn collectTypes(scanner: *const Scanner, arena: mem.Allocator) ![]Line {
     return lines;
 }
 
-fn creditDirectories(scanner: *Scanner, arena: mem.Allocator, links: []const *Node, displayed: *std.ArrayList(*Node)) !void {
+fn creditDirectories(scanner: *Scanner, arena: mem.Allocator, links: *std.ArrayList(*Node), displayed: *std.ArrayList(*Node)) !void {
     var subdirectories: std.AutoHashMapUnmanaged(*Node, std.ArrayList(*Node)) = .empty;
 
     for (scanner.workers) |*worker| {
@@ -432,8 +451,12 @@ fn creditDirectories(scanner: *Scanner, arena: mem.Allocator, links: []const *No
 
     const ordered = try scanner.attachInVisitOrder(arena, &subdirectories);
 
-    for (links) |link| {
+    for (links.items) |link| {
         link.attach(link.maybe_parent orelse unreachable);
+    }
+
+    if (scanner.options.filter.hasPatterns()) {
+        try scanner.filterAttached(ordered, links);
     }
 
     try scanner.offerAttached(arena, ordered, displayed);
@@ -441,6 +464,38 @@ fn creditDirectories(scanner: *Scanner, arena: mem.Allocator, links: []const *No
 
 fn findVisited(scanner: *const Scanner, directory: *Node) *Node {
     return scanner.visited.get(.{ .device = directory.device, .inode = directory.inode }) orelse directory;
+}
+
+fn filterAttached(scanner: *Scanner, directories: []const *Node, links: *std.ArrayList(*Node)) !void {
+    const worker = &scanner.workers[0];
+
+    for (directories) |directory| {
+        const parent = directory.maybe_parent orelse unreachable;
+
+        if (scanner.tracksVisits(directory.device) and !try worker.passesPatterns(parent, directory.name)) {
+            directory.size.store(0, .monotonic);
+        }
+    }
+
+    var kept_count: usize = 0;
+
+    for (links.items) |link| {
+        const parent = link.maybe_parent orelse unreachable;
+
+        if (scanner.tracksVisits(link.device) and !try worker.passesPatterns(parent, link.name)) {
+            if (link.refers_to == .file) {
+                parent.removeChild();
+                continue;
+            }
+
+            link.size.store(0, .monotonic);
+        }
+
+        links.items[kept_count] = link;
+        kept_count += 1;
+    }
+
+    links.shrinkRetainingCapacity(kept_count);
 }
 
 const Listed = struct { directory: *Node, parent: *Node };
@@ -481,6 +536,7 @@ fn attachInVisitOrder(
         }
 
         directory.name = listed.directory.name;
+        directory.hides_children = scanner.isCollapsed(listed.parent, directory.name);
         directory.attach(listed.parent);
         try ordered.append(arena, directory);
         try pushListed(arena, &pending, directory, subdirectories);

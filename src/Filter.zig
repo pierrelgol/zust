@@ -27,6 +27,10 @@ pub const TimeRange = struct {
     last: i64,
 
     pub fn parse(text: []const u8, midnight: i64) !TimeRange {
+        if (mem.findScalar(u8, text, '_') != null) {
+            return error.InvalidCharacter;
+        }
+
         const days = try std.fmt.parseInt(i64, text, 10);
         const start = midnight -| (math.cast(i64, @abs(days)) orelse return error.Overflow) *| clock.day_seconds;
 
@@ -66,6 +70,12 @@ fn isAllowed(maybe_range: ?TimeRange, seconds: i64) bool {
 }
 
 pub fn allowsPath(filter: *const Filter, allocator: mem.Allocator, scratch: *Regex.Scratch, path: []const u8) !bool {
+    if (!std.unicode.utf8ValidateSlice(path)) {
+        const valid_path = try std.fmt.allocPrint(allocator, "{f}", .{std.unicode.fmtUtf8(path)});
+        defer allocator.free(valid_path);
+        return filter.allowsPath(allocator, scratch, valid_path);
+    }
+
     if (filter.included.len > 0 and !try matchesAny(filter.included, allocator, scratch, path)) {
         return false;
     }
@@ -83,6 +93,17 @@ fn matchesAny(patterns: []const Regex, allocator: mem.Allocator, scratch: *Regex
     return false;
 }
 
+test "invalid names match as replacement characters" {
+    var arena_allocator: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_allocator.deinit();
+
+    const arena = arena_allocator.allocator();
+    var filter: Filter = .empty;
+    filter.included = &.{try .compile(arena, "^a\\x{FFFD}\\x{FFFD}$")};
+    var scratch: Regex.Scratch = .empty;
+    try std.testing.expect(try filter.allowsPath(arena, &scratch, "a\xff\xe6\x97"));
+}
+
 test "days are counted back from midnight" {
     const day = clock.day_seconds;
     const midnight = 100 * day;
@@ -98,4 +119,5 @@ test "days are counted back from midnight" {
     try std.testing.expect(older.contains(midnight - 2 * day) and !older.contains(midnight - 2 * day + 1));
 
     try std.testing.expectError(error.InvalidCharacter, TimeRange.parse("two", midnight));
+    try std.testing.expectError(error.InvalidCharacter, TimeRange.parse("1_0", midnight));
 }

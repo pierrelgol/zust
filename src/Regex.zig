@@ -52,6 +52,8 @@ const Assertion = enum {
     line_end,
     word_boundary,
     no_word_boundary,
+    word_start,
+    word_end,
 };
 
 const Class = struct {
@@ -126,8 +128,10 @@ const Flags = struct {
 
 const maximum_instruction_count = 200_000;
 const maximum_nesting = 200;
+const maximum_expression_depth = 1000;
 
 extern "c" fn iswalnum(c_uint) c_int;
+extern "c" fn wcwidth(c_int) c_int;
 extern "c" fn towlower(c_uint) c_uint;
 extern "c" fn towupper(c_uint) c_uint;
 
@@ -143,7 +147,7 @@ pub fn compile(arena: mem.Allocator, pattern: []const u8) Error!Regex {
         return error.InvalidRegex;
     }
 
-    var compiler: Compiler = .{ .arena = arena, .instructions = .empty };
+    var compiler: Compiler = .{ .arena = arena, .instructions = .empty, .depth = 0 };
     try compiler.emitExpression(expression);
     _ = try compiler.emit(.match);
 
@@ -230,6 +234,8 @@ const Position = struct {
             .line_end => position.maybe_next == null or position.maybe_next == '\n',
             .word_boundary => is_after_word != is_before_word,
             .no_word_boundary => is_after_word == is_before_word,
+            .word_start => !is_after_word and is_before_word,
+            .word_end => is_after_word and !is_before_word,
         };
     }
 };
@@ -242,12 +248,17 @@ fn isWord(maybe_codepoint: ?u21) bool {
 fn isOfKind(codepoint: u21, kind: Class.Kind) bool {
     return switch (kind) {
         .digit => codepoint >= '0' and codepoint <= '9',
-        .word => codepoint == '_' or iswalnum(codepoint) != 0,
+        .word => codepoint == '_' or iswalnum(codepoint) != 0 or isCombiningMark(codepoint),
         .space => switch (codepoint) {
             ' ', '\t'...'\r', 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
             else => false,
         },
     };
+}
+
+fn isCombiningMark(codepoint: u21) bool {
+    const is_format_control = codepoint == 0x200B or (codepoint >= 0x200E and codepoint <= 0x206F);
+    return codepoint > 127 and !is_format_control and wcwidth(codepoint) == 0;
 }
 
 fn takeCodepoint(remaining: *[]const u8) u21 {
@@ -268,6 +279,7 @@ fn takeCodepoint(remaining: *[]const u8) u21 {
 const Compiler = struct {
     arena: mem.Allocator,
     instructions: std.ArrayList(Instruction),
+    depth: usize,
 
     fn emit(compiler: *Compiler, instruction: Instruction) Error!u32 {
         if (compiler.instructions.items.len == maximum_instruction_count) {
@@ -284,6 +296,13 @@ const Compiler = struct {
     }
 
     fn emitExpression(compiler: *Compiler, expression: Expression) Error!void {
+        compiler.depth += 1;
+        defer compiler.depth -= 1;
+
+        if (compiler.depth > maximum_expression_depth) {
+            return error.RegexTooLarge;
+        }
+
         switch (expression) {
             .empty => {},
             .class => |class| _ = try compiler.emit(.{ .class = class }),
@@ -316,8 +335,14 @@ const Compiler = struct {
     }
 
     fn emitRepetition(compiler: *Compiler, repetition: Repetition) Error!void {
+        const start = compiler.nextIndex();
+
         for (0..repetition.minimum) |_| {
             try compiler.emitExpression(repetition.expression.*);
+
+            if (compiler.nextIndex() == start) {
+                return;
+            }
         }
 
         const maximum = repetition.maybe_maximum orelse {
@@ -575,6 +600,8 @@ const Parser = struct {
             'z' => .text_end,
             'b' => .word_boundary,
             'B' => .no_word_boundary,
+            '<' => .word_start,
+            '>' => .word_end,
             else => null,
         };
 
@@ -660,6 +687,14 @@ const Parser = struct {
         const is_negated = parser.takeIf('^');
         var items: std.ArrayList(Class.Item) = .empty;
 
+        while (parser.takeIf('-')) {
+            try items.append(parser.arena, literalItem('-'));
+        }
+
+        if (items.items.len == 0 and parser.takeIf(']')) {
+            try items.append(parser.arena, literalItem(']'));
+        }
+
         while (true) {
             const remaining = parser.pattern[parser.index..];
 
@@ -671,7 +706,7 @@ const Parser = struct {
 
             const codepoint = parser.take() orelse return error.InvalidRegex;
 
-            if (codepoint == ']' and items.items.len > 0) {
+            if (codepoint == ']') {
                 break;
             }
 
@@ -829,10 +864,15 @@ test "patterns match like the regex crate" {
     try expectMatch(false, "\\bcat\\b", "concatenate");
     try expectMatch(true, "[^/]+/[[:upper:]]\\w*$", "src/Args");
     try expectMatch(true, "x{0}y", "y");
+    try expectMatch(true, "((((x{0}){9999}){9999}){9999}){9999}y", "y");
     try expectMatch(true, "(a*)*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab");
     try expectMatch(false, "(a*)*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     try expectMatch(true, "[]a]", "]");
     try expectMatch(true, "[a-]", "-");
+    try expectMatch(false, "[--A-Z]", ".");
+    try expectMatch(true, "[]-]", "-");
+    try expectMatch(true, "\\<cat\\>", "a cat sat");
+    try expectMatch(false, "\\<cat\\>", "concatenate");
     try expectMatch(true, "é{2}", "éé");
     try expectMatch(true, "\\x{e9}", "é");
     try expectMatch(true, "(?P<name>a)(?<other>b)", "ab");
@@ -849,5 +889,6 @@ test "invalid patterns are rejected" {
     }
 
     try std.testing.expectError(error.UnsupportedRegex, compile(arena, "\\pL"));
+    try std.testing.expectError(error.RegexTooLarge, compile(arena, "a" ++ &@as([20_000]u8, @splat('*'))));
     try std.testing.expectError(error.RegexTooLarge, compile(arena, "((a{999}){999}){999}"));
 }

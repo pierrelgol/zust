@@ -100,6 +100,35 @@ pub const OutputFormat = enum {
         return names.get(text);
     }
 
+    pub fn parsePrefix(text: []const u8) ?OutputFormat {
+        if (parse(text)) |format| {
+            return format;
+        }
+
+        if (text.len == 0) {
+            return null;
+        }
+
+        const is_binary = mem.findAny(u8, text, "iI") != null;
+
+        return switch (std.ascii.toLower(text[0])) {
+            'b' => .byte,
+            'k' => pickUnit(is_binary, .kibibyte, .kilobyte),
+            'm' => pickUnit(is_binary, .mebibyte, .megabyte),
+            'g' => pickUnit(is_binary, .gibibyte, .gigabyte),
+            't' => pickUnit(is_binary, .tebibyte, .terabyte),
+            else => null,
+        };
+    }
+
+    fn pickUnit(is_binary: bool, binary: OutputFormat, decimal: OutputFormat) OutputFormat {
+        if (is_binary) {
+            return binary;
+        }
+
+        return decimal;
+    }
+
     pub fn unitSize(format: OutputFormat) u64 {
         return switch (format) {
             .si, .byte => 1,
@@ -320,6 +349,10 @@ pub fn init(arena: mem.Allocator, it: *process.Args.Iterator, defaults: Args, re
             } else if (maybe_value != null) {
                 return error.UnexpectedValue;
             }
+
+            if (args.maybe_information != null) {
+                return args;
+            }
         } else if (looksLikeOption(argument)) {
             for (argument[1..], 2..) |short_name, value_start| {
                 const option = optionFromShortName(short_name) orelse return error.UnknownOption;
@@ -329,6 +362,10 @@ pub fn init(arena: mem.Allocator, it: *process.Args.Iterator, defaults: Args, re
                     const maybe_value = attachedShortValue(argument[value_start..]);
                     try args.setValue(arena, option, maybe_value orelse try nextValue(it, option));
                     break;
+                }
+
+                if (args.maybe_information != null) {
+                    return args;
                 }
             }
         } else {
@@ -429,13 +466,20 @@ fn enableFlag(args: *Args, option: Option) bool {
 
 fn setValue(args: *Args, arena: mem.Allocator, option: Option, value: []const u8) !void {
     switch (option) {
-        .depth => args.depth = math.lossyCast(u32, try parseCount(value)),
+        .depth => args.depth = clampDepth(try parseCount(value)),
         .threads => args.threads = math.lossyCast(u32, try parseCount(value)),
         .config => args.maybe_config = value,
         .@"number-of-lines" => args.maybe_number_of_lines = try parseCount(value),
         .@"ignore-directory" => try args.ignore_directory.append(arena, value),
         .@"ignore-all-in-file" => args.maybe_ignore_all_in_file = value,
-        .@"min-size" => args.maybe_min_size = value,
+        .@"min-size" => {
+            var given = args.*;
+            given.maybe_min_size = value;
+
+            if (args.maybe_min_size == null or !std.meta.isError(given.minimumSize())) {
+                args.maybe_min_size = value;
+            }
+        },
         .@"invert-filter" => try args.invert_filter.append(arena, value),
         .filter => try args.filter.append(arena, value),
         .@"terminal-width" => args.maybe_terminal_width = try parseCount(value),
@@ -455,7 +499,15 @@ fn setValue(args: *Args, arena: mem.Allocator, option: Option, value: []const u8
     }
 }
 
+pub fn clampDepth(depth: u64) u32 {
+    return @intCast(@min(depth, empty.depth - 1));
+}
+
 fn parseCount(text: []const u8) !usize {
+    if (mem.findAny(u8, text, "_-") != null) {
+        return error.InvalidValue;
+    }
+
     return std.fmt.parseInt(usize, text, 10) catch return error.InvalidValue;
 }
 
@@ -560,6 +612,7 @@ test "invalid command lines are rejected" {
     try std.testing.expectError(error.MissingValue, initFromSlice(arena, &.{ "zust", "-d", "-x" }));
     try std.testing.expectError(error.UnexpectedValue, initFromSlice(arena, &.{ "zust", "--apparent-size=true" }));
     try std.testing.expectError(error.InvalidValue, initFromSlice(arena, &.{ "zust", "-o", "zz" }));
+    try std.testing.expectError(error.InvalidValue, initFromSlice(arena, &.{ "zust", "-n", "1_0" }));
     try std.testing.expectError(error.RepeatedOption, initFromSlice(arena, &.{ "zust", "-rr" }));
     try std.testing.expectError(error.ConflictingOptions, initFromSlice(arena, &.{ "zust", "-D", "--only-file" }));
 }
