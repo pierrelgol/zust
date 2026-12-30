@@ -14,12 +14,14 @@ repeated_devices: Scanner.DeviceSet,
 repeats_subvolumes: bool,
 serial_devices: Scanner.DeviceSet,
 blockless_devices: Scanner.DeviceSet,
+process_devices: Scanner.DeviceSet,
 
 pub const empty: Mounts = .{
     .repeated_devices = .empty,
     .repeats_subvolumes = false,
     .serial_devices = .empty,
     .blockless_devices = .empty,
+    .process_devices = .empty,
 };
 
 const Mount = struct {
@@ -27,6 +29,10 @@ const Mount = struct {
     root: []const u8,
     point: []const u8,
     kind: Kind,
+
+    fn isBlockless(mount: Mount) bool {
+        return mount.kind == .blockless or mount.kind == .process;
+    }
 
     fn isBefore(_: void, left: Mount, right: Mount) bool {
         if (left.device != right.device) {
@@ -37,7 +43,7 @@ const Mount = struct {
     }
 };
 
-const Kind = enum { ordinary, subvolume, serial, blockless };
+const Kind = enum { ordinary, subvolume, serial, blockless, process };
 
 const kinds: std.StaticStringMap(Kind) = .initComptime(.{
     .{ "squashfs", .serial },
@@ -47,7 +53,7 @@ const kinds: std.StaticStringMap(Kind) = .initComptime(.{
     .{ "cgroup2", .blockless },
     .{ "configfs", .blockless },
     .{ "debugfs", .blockless },
-    .{ "proc", .blockless },
+    .{ "proc", .process },
     .{ "securityfs", .blockless },
     .{ "sysfs", .blockless },
     .{ "tracefs", .blockless },
@@ -136,6 +142,10 @@ fn classify(arena: mem.Allocator, mounts: []Mount, roots: []const Root) !Mounts 
         if (mount.kind == .serial) {
             try classified.serial_devices.put(arena, mount.device, {});
         }
+
+        if (mount.kind == .process) {
+            try classified.process_devices.put(arena, mount.device, {});
+        }
     }
 
     try classified.findRepeated(arena, mounts, roots);
@@ -147,6 +157,10 @@ fn findRepeated(classified: *Mounts, arena: mem.Allocator, mounts: []Mount, root
     var maybe_outer: ?Mount = null;
 
     for (mounts) |mount| {
+        if (!Root.isReached(roots, mount.point)) {
+            continue;
+        }
+
         const outer = maybe_outer orelse mount;
         const is_inside = maybe_outer != null and outer.device == mount.device and paths.contains(outer.root, mount.root);
 
@@ -155,10 +169,8 @@ fn findRepeated(classified: *Mounts, arena: mem.Allocator, mounts: []Mount, root
             continue;
         }
 
-        if (Root.isScanned(roots, outer.point) or Root.isScanned(roots, mount.point)) {
-            try classified.repeated_devices.put(arena, mount.device, {});
-            classified.repeats_subvolumes = classified.repeats_subvolumes or mount.kind == .subvolume;
-        }
+        try classified.repeated_devices.put(arena, mount.device, {});
+        classified.repeats_subvolumes = classified.repeats_subvolumes or mount.kind == .subvolume;
     }
 }
 
@@ -167,14 +179,14 @@ fn findBlocklessDevices(arena: mem.Allocator, mounts: []const Mount) !Scanner.De
     var device_by_point: std.StringHashMapUnmanaged(u64) = .empty;
 
     for (mounts) |mount| {
-        if (mount.kind == .blockless) {
+        if (mount.isBlockless()) {
             try devices.put(arena, mount.device, {});
             try device_by_point.put(arena, mount.point, mount.device);
         }
     }
 
     for (mounts) |mount| {
-        if (mount.kind == .blockless) {
+        if (mount.isBlockless()) {
             continue;
         }
 
@@ -201,6 +213,9 @@ test "only mounts that show the same directories are repeated" {
     const spaced: Root = .{ .entry = undefined, .real_path = "/home/a b" };
     const everything: Root = .{ .entry = undefined, .real_path = "/" };
 
+    const original: Root = .{ .entry = undefined, .real_path = "/srv/a" };
+    const inside_bound: Root = .{ .entry = undefined, .real_path = "/home/bound/a" };
+
     const plain = "1 0 8:1 / / rw - ext4 a rw\n2 1 8:2 / /home/disk rw - ext4 b rw\n";
     const bound = plain ++ "3 1 8:1 /srv /home/bound rw - ext4 a rw\n";
     const escaped = "1 0 8:1 /srv /home/a\\040b rw - ext4 a rw\n2 1 8:1 / / rw - ext4 a rw\n";
@@ -209,6 +224,8 @@ test "only mounts that show the same directories are repeated" {
 
     try std.testing.expectEqual(0, (try classify(arena, try parseTable(arena, plain), &.{home})).repeated_devices.count());
     try std.testing.expectEqual(1, (try classify(arena, try parseTable(arena, bound), &.{home})).repeated_devices.count());
+    try std.testing.expectEqual(1, (try classify(arena, try parseTable(arena, bound), &.{ inside_bound, original })).repeated_devices.count());
+    try std.testing.expectEqual(0, (try classify(arena, try parseTable(arena, bound), &.{original})).repeated_devices.count());
     try std.testing.expectEqual(1, (try classify(arena, try parseTable(arena, escaped), &.{spaced})).repeated_devices.count());
     try std.testing.expect(!(try classify(arena, try parseTable(arena, subvolumes), &.{everything})).isRepeated(1));
     try std.testing.expect((try classify(arena, try parseTable(arena, nested_subvolumes), &.{everything})).isRepeated(1));
@@ -233,6 +250,8 @@ test "a blockless device is kept only when nothing else is mounted below it" {
     try std.testing.expectEqual(2, mounts.blockless_devices.count());
     try std.testing.expect(mounts.blockless_devices.contains(Entry.linuxDevice(0, 5)));
     try std.testing.expect(mounts.blockless_devices.contains(Entry.linuxDevice(0, 6)));
+    try std.testing.expectEqual(1, mounts.process_devices.count());
+    try std.testing.expect(mounts.process_devices.contains(Entry.linuxDevice(0, 5)));
     try std.testing.expectEqual(1, mounts.serial_devices.count());
     try std.testing.expect(mounts.serial_devices.contains(Entry.linuxDevice(7, 1)));
 }

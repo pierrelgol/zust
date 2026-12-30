@@ -14,6 +14,10 @@ pub const Scratch = struct {
     pending: std.ArrayList(u32),
     visited_steps: std.ArrayList(u64),
     step: u64,
+    state_key: std.ArrayList(u8),
+    states_arena: std.heap.ArenaAllocator,
+    states: std.ArrayList(State),
+    state_indexes: std.StringHashMapUnmanaged(u32),
 
     pub const empty: Scratch = .{
         .current = .empty,
@@ -21,6 +25,10 @@ pub const Scratch = struct {
         .pending = .empty,
         .visited_steps = .empty,
         .step = 0,
+        .state_key = .empty,
+        .states_arena = .init(std.heap.page_allocator),
+        .states = .empty,
+        .state_indexes = .empty,
     };
 
     fn prepare(scratch: *Scratch, allocator: mem.Allocator, instruction_count: usize) !void {
@@ -31,11 +39,61 @@ pub const Scratch = struct {
             @memset(scratch.visited_steps.items[previous_count..], 0);
         }
 
-        scratch.current.clearRetainingCapacity();
-        scratch.following.clearRetainingCapacity();
+        if (scratch.states_arena.queryCapacity() > maximum_states_size) {
+            scratch.states = .empty;
+            scratch.state_indexes = .empty;
+            _ = scratch.states_arena.reset(.{ .retain_with_limit = maximum_states_size / 2 });
+        }
+
         scratch.pending.clearRetainingCapacity();
     }
+
+    fn findState(scratch: *Scratch, allocator: mem.Allocator, regex: *const Regex, maybe_previous: ?u21) !u32 {
+        const following = scratch.following.items;
+        mem.sortUnstable(u32, following, {}, std.sort.asc(u32));
+
+        scratch.state_key.clearRetainingCapacity();
+        try scratch.state_key.appendSlice(allocator, mem.asBytes(&regex));
+        try scratch.state_key.append(allocator, previousKind(maybe_previous));
+        try scratch.state_key.appendSlice(allocator, mem.sliceAsBytes(following));
+
+        const arena = scratch.states_arena.allocator();
+        const index = try scratch.state_indexes.getOrPut(arena, scratch.state_key.items);
+
+        if (!index.found_existing) {
+            index.key_ptr.* = try arena.dupe(u8, scratch.state_key.items);
+            index.value_ptr.* = @intCast(scratch.states.items.len);
+            try scratch.states.append(arena, .{
+                .maybe_previous = maybe_previous,
+                .following = try arena.dupe(u32, following),
+                .targets = @splat(.unknown),
+            });
+        }
+
+        return index.value_ptr.*;
+    }
 };
+
+const State = struct {
+    maybe_previous: ?u21,
+    following: []const u32,
+    targets: [ascii_count + 1]Target,
+};
+
+const Target = enum(u32) { unknown = math.maxInt(u32), match = math.maxInt(u32) - 1, _ };
+
+const ascii_count = 128;
+const maximum_states_size = 4 * 1024 * 1024;
+
+fn previousKind(maybe_previous: ?u21) u8 {
+    const previous = maybe_previous orelse return 0;
+
+    if (previous == '\n') {
+        return 1;
+    }
+
+    return @as(u8, 2) + @intFromBool(isWord(previous));
+}
 
 const Instruction = union(enum) {
     class: Class,
@@ -156,41 +214,71 @@ pub fn compile(arena: mem.Allocator, pattern: []const u8) Error!Regex {
 
 pub fn isMatch(regex: *const Regex, allocator: mem.Allocator, scratch: *Scratch, text: []const u8) !bool {
     try scratch.prepare(allocator, regex.instructions.len);
+    scratch.following.clearRetainingCapacity();
 
-    var position: Position = .{ .maybe_previous = null, .maybe_next = null };
+    var state_index = try scratch.findState(allocator, regex, null);
     var remaining = text;
 
     while (true) {
-        position.maybe_next = null;
+        var maybe_next: ?u21 = null;
 
         if (remaining.len > 0) {
-            position.maybe_next = takeCodepoint(&remaining);
+            maybe_next = takeCodepoint(&remaining);
         }
 
-        scratch.step += 1;
+        const symbol = maybe_next orelse ascii_count;
+        var target: Target = .unknown;
 
-        for (scratch.following.items) |instruction_index| {
-            if (try regex.follow(allocator, scratch, instruction_index, position)) {
-                return true;
+        if (symbol < ascii_count or maybe_next == null) {
+            target = scratch.states.items[state_index].targets[symbol];
+        }
+
+        if (target == .unknown) {
+            target = try regex.step(allocator, scratch, state_index, maybe_next);
+
+            if (symbol < ascii_count or maybe_next == null) {
+                scratch.states.items[state_index].targets[symbol] = target;
             }
         }
 
-        if (try regex.follow(allocator, scratch, 0, position)) {
+        if (target == .match) {
             return true;
         }
 
-        const codepoint = position.maybe_next orelse return false;
-        scratch.following.clearRetainingCapacity();
-
-        for (scratch.current.items) |instruction_index| {
-            if (regex.instructions[instruction_index].class.contains(codepoint)) {
-                try scratch.following.append(allocator, instruction_index + 1);
-            }
+        if (maybe_next == null) {
+            return false;
         }
 
-        scratch.current.clearRetainingCapacity();
-        position.maybe_previous = codepoint;
+        state_index = @backingInt(target);
     }
+}
+
+fn step(regex: *const Regex, allocator: mem.Allocator, scratch: *Scratch, state_index: u32, maybe_next: ?u21) !Target {
+    const state = scratch.states.items[state_index];
+    const position: Position = .{ .maybe_previous = state.maybe_previous, .maybe_next = maybe_next };
+    scratch.step += 1;
+    scratch.current.clearRetainingCapacity();
+
+    for (state.following) |instruction_index| {
+        if (try regex.follow(allocator, scratch, instruction_index, position)) {
+            return .match;
+        }
+    }
+
+    if (try regex.follow(allocator, scratch, 0, position)) {
+        return .match;
+    }
+
+    const codepoint = maybe_next orelse return @fromBackingInt(state_index);
+    scratch.following.clearRetainingCapacity();
+
+    for (scratch.current.items) |instruction_index| {
+        if (regex.instructions[instruction_index].class.contains(codepoint)) {
+            try scratch.following.append(allocator, instruction_index + 1);
+        }
+    }
+
+    return @fromBackingInt(try scratch.findState(allocator, regex, codepoint));
 }
 
 fn follow(regex: *const Regex, allocator: mem.Allocator, scratch: *Scratch, start: u32, position: Position) !bool {
@@ -263,6 +351,12 @@ fn isCombiningMark(codepoint: u21) bool {
 
 fn takeCodepoint(remaining: *[]const u8) u21 {
     const text = remaining.*;
+
+    if (text[0] < ascii_count) {
+        remaining.* = text[1..];
+        return text[0];
+    }
+
     const length = std.unicode.utf8ByteSequenceLength(text[0]) catch 1;
 
     if (length <= text.len) {

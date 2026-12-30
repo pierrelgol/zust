@@ -22,6 +22,7 @@ child_count: std.atomic.Value(u32),
 is_directory: bool,
 refers_to: Entry.Kind,
 hides_children: bool,
+is_kept: bool,
 
 pub fn jumpForChild(parent: *const Node) *const Node {
     const jump = parent.jump;
@@ -124,10 +125,6 @@ pub fn displayOrder(_: void, left: *const Node, right: *const Node) math.Order {
     }
 
     return paths.order(left_branch.name, right_branch.name);
-}
-
-pub fn isDisplayedBefore(_: void, left: *const Node, right: *const Node) bool {
-    return displayOrder({}, left, right) == .gt;
 }
 
 pub fn isLinkVisitedBefore(_: void, left: *const Node, right: *const Node) bool {

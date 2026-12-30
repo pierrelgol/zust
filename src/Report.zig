@@ -141,6 +141,10 @@ fn writeJsonLine(arena: mem.Allocator, stringify: *std.json.Stringify, line: Lin
 }
 
 fn replaceInvalidText(arena: mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(text)) {
+        return text;
+    }
+
     return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(text)});
 }
 

@@ -296,6 +296,7 @@ fn scanOptions(arena: mem.Allocator, io: Io, args: Args, roots: []const Root, ma
         .maximum_depth = args.depth,
         .maximum_nodes = maximum_lines,
         .maybe_minimum_size = maybe_minimum_size,
+        .lists_denied = args.print_errors,
         .maybe_allowed_devices = maybe_allowed_devices,
         .filter = try findFilter(arena, io, args),
         .ignored_names = ignored.names,
@@ -497,6 +498,12 @@ fn addName(arena: mem.Allocator, names: *Scanner.Names, path: []const u8) !void 
     try parent_names.value_ptr.put(arena, std.fs.path.basename(path), {});
 }
 
+fn addPath(arena: mem.Allocator, ignored_paths: *std.StringHashMapUnmanaged(void), path: []const u8) !void {
+    if (try findIdentity(arena, path) != null) {
+        try ignored_paths.put(arena, path, {});
+    }
+}
+
 fn findIgnored(arena: mem.Allocator, args: Args, roots: []const Root) !Ignored {
     var ignored: Ignored = .empty;
 
@@ -504,7 +511,7 @@ fn findIgnored(arena: mem.Allocator, args: Args, roots: []const Root) !Ignored {
         if (std.fs.path.isAbsolute(ignored_path)) {
             const path = try resolveAbsolutePath(arena, ignored_path);
             try addName(arena, &ignored.names, path);
-            try ignored.paths.put(arena, path, {});
+            try addPath(arena, &ignored.paths, path);
             continue;
         }
 
@@ -512,7 +519,7 @@ fn findIgnored(arena: mem.Allocator, args: Args, roots: []const Root) !Ignored {
             try addName(arena, &ignored.names, try std.fs.path.resolvePosix(arena, &.{ root.real_path, ignored_path }));
 
             if (std.fs.path.isAbsolute(root.entry.name)) {
-                try ignored.paths.put(arena, try std.fs.path.resolvePosix(arena, &.{ root.entry.name, ignored_path }), {});
+                try addPath(arena, &ignored.paths, try std.fs.path.resolvePosix(arena, &.{ root.entry.name, ignored_path }));
             }
         }
     }

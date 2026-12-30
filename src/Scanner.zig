@@ -55,6 +55,7 @@ pub const Options = struct {
     maximum_depth: u32,
     maximum_nodes: usize,
     maybe_minimum_size: ?u64,
+    lists_denied: bool,
     maybe_allowed_devices: ?DeviceSet,
     filter: Filter,
     ignored_names: Names,
@@ -111,6 +112,7 @@ pub fn scan(
         .is_directory = true,
         .refers_to = .directory,
         .hides_children = false,
+        .is_kept = false,
     };
 
     var scanner: Scanner = .{
@@ -218,7 +220,7 @@ pub fn sharePart(scanner: *Scanner, part: Work) !void {
 pub fn isKnownEmpty(scanner: *const Scanner, directory: *const Node) bool {
     const options = &scanner.options;
 
-    if (options.measure != .allocated or options.dereference_links) {
+    if (options.measure != .allocated or options.dereference_links or options.lists_denied) {
         return false;
     }
 
@@ -319,14 +321,23 @@ fn collect(scanner: *Scanner, arena: mem.Allocator, root_nodes: []const *Node) !
 
     for (scanner.workers) |*worker| {
         try displayed.appendSlice(arena, worker.largest.items);
+        try displayed.appendSlice(arena, worker.empty_matches.items);
         try links.appendSlice(arena, worker.links.items);
-        try problems.missing.appendSlice(arena, worker.problems.missing.items);
-        try problems.denied.appendSlice(arena, worker.problems.denied.items);
-        try problems.other.appendSlice(arena, worker.problems.other.items);
+        try problems.other.appendSlice(arena, worker.failures.items);
     }
 
     if (scanner.recordsDirectories()) {
         try scanner.creditDirectories(arena, &links, &displayed);
+    }
+
+    for (scanner.workers) |*worker| {
+        for (worker.missing.items) |missing| {
+            try problems.missing.append(arena, try formatPath(arena, missing.directory, missing.name));
+        }
+
+        for (worker.denied.items) |directory| {
+            try problems.denied.append(arena, try findPath(arena, directory));
+        }
     }
 
     try scanner.creditLinks(arena, links.items, &displayed);
@@ -337,7 +348,7 @@ fn collect(scanner: *Scanner, arena: mem.Allocator, root_nodes: []const *Node) !
     }
 
     const root = scanner.pickRoot(root_nodes);
-    const largest = scanner.keepLargest(displayed.items, root);
+    const largest = try scanner.keepLargest(arena, displayed.items, root);
     var labels: Labels = .empty;
 
     if (options.labels_roots and root == scanner.total) {
@@ -367,26 +378,41 @@ fn collect(scanner: *Scanner, arena: mem.Allocator, root_nodes: []const *Node) !
     return .{ .root = try buildLine(arena, root, &labels), .problems = problems };
 }
 
-fn keepLargest(scanner: *const Scanner, displayed: []*Node, root: *const Node) []const *Node {
-    mem.sortUnstable(*Node, displayed, {}, Node.isDisplayedBefore);
+fn keepLargest(scanner: *const Scanner, arena: mem.Allocator, displayed: []*Node, root: *const Node) ![]const *Node {
+    const maximum_nodes = scanner.options.maximum_nodes;
     var kept_count: usize = 0;
 
     for (displayed) |node| {
-        if (kept_count == scanner.options.maximum_nodes) {
-            break;
-        }
-
-        const is_repeated = kept_count > 0 and displayed[kept_count - 1] == node;
-
-        if (is_repeated or node == root or !scanner.isReachable(node, root)) {
+        if (node.is_kept or node == root or !scanner.isReachable(node, root)) {
             continue;
         }
 
+        node.is_kept = true;
         displayed[kept_count] = node;
         kept_count += 1;
     }
 
-    return displayed[0..kept_count];
+    if (kept_count <= maximum_nodes) {
+        return displayed[0..kept_count];
+    }
+
+    var largest: std.PriorityQueue(*Node, void, Node.displayOrder) = .empty;
+
+    for (displayed[0..kept_count]) |node| {
+        if (largest.items.len == maximum_nodes) {
+            const smallest = largest.peek() orelse break;
+
+            if (Node.displayOrder({}, node, smallest) != .gt) {
+                continue;
+            }
+
+            _ = largest.pop();
+        }
+
+        try largest.push(arena, node);
+    }
+
+    return largest.items;
 }
 
 fn isReachable(scanner: *const Scanner, node: *const Node, root: *const Node) bool {
@@ -413,8 +439,12 @@ fn buildLine(arena: mem.Allocator, node: *const Node, labels: *const Labels) !Li
 
 fn findPath(arena: mem.Allocator, node: *const Node) ![]const u8 {
     const parent = node.maybe_parent orelse return node.name;
+    return formatPath(arena, parent, node.name);
+}
+
+fn formatPath(arena: mem.Allocator, directory: *const Node, name: []const u8) ![]const u8 {
     var text: std.ArrayList(u8) = .empty;
-    return parent.formatPath(arena, &text, node.name);
+    return directory.formatPath(arena, &text, name);
 }
 
 fn collectTypes(scanner: *const Scanner, arena: mem.Allocator) ![]Line {
@@ -689,6 +719,7 @@ const test_options: Options = .{
     .maximum_depth = std.math.maxInt(u32),
     .maximum_nodes = 100,
     .maybe_minimum_size = null,
+    .lists_denied = false,
     .maybe_allowed_devices = null,
     .filter = .empty,
     .ignored_names = .empty,

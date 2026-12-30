@@ -42,6 +42,16 @@ pub fn isScanned(roots: []const Root, path: []const u8) bool {
     return following_index > 0 and roots[following_index - 1].contains(path);
 }
 
+pub fn isReached(roots: []const Root, mount_point: []const u8) bool {
+    for (roots) |root| {
+        if (paths.contains(mount_point, root.real_path)) {
+            return true;
+        }
+    }
+
+    return isScanned(roots, mount_point);
+}
+
 fn pathForTest(arena: mem.Allocator, random: std.Random) ![]const u8 {
     const names = [_][]const u8{ "a", "a b", "a-b", "a!", "ab", "b", " ", "\xff" };
     var path: std.ArrayList(u8) = .empty;

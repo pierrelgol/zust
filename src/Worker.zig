@@ -16,10 +16,13 @@ arena: std.heap.ArenaAllocator,
 buffer: []align(8) u8,
 pending: std.Deque(*Node),
 largest: std.PriorityQueue(*Node, void, Node.displayOrder),
+empty_matches: std.ArrayList(*Node),
 links: std.ArrayList(*Node),
 directories: std.ArrayList(*Node),
 file_types: std.StringHashMapUnmanaged(u64),
-problems: Scanner.Problems,
+missing: std.ArrayList(Missing),
+denied: std.ArrayList(*const Node),
+failures: std.ArrayList([]const u8),
 regex_scratch: Regex.Scratch,
 path_text: std.ArrayList(u8),
 path_buffer: [std.c.PATH_MAX]u8,
@@ -38,6 +41,11 @@ const keeps_parents_open = builtin.os.tag != .linux;
 const can_split = @hasDecl(Listing, "takeHalf");
 const listing_buffer_size = 128 * 1024;
 
+pub const Missing = struct {
+    directory: *const Node,
+    name: []const u8,
+};
+
 const PartialPath = struct {
     start: usize,
     maybe_remainder: ?*const Node,
@@ -50,10 +58,13 @@ pub fn init(scanner: *Scanner) !Worker {
         .buffer = try std.heap.page_allocator.alignedAlloc(u8, .@"8", listing_buffer_size),
         .pending = .empty,
         .largest = .empty,
+        .empty_matches = .empty,
         .links = .empty,
         .directories = .empty,
         .file_types = .empty,
-        .problems = .empty,
+        .missing = .empty,
+        .denied = .empty,
+        .failures = .empty,
         .regex_scratch = .empty,
         .path_text = .empty,
         .path_buffer = undefined,
@@ -175,7 +186,7 @@ fn initListing(worker: *Worker, descriptor: std.c.fd_t, work: Scanner.Work) List
     const options = &worker.scanner.options;
 
     if (can_split and work.records.len > 0) {
-        return .initPart(descriptor, work.records, options.measure);
+        return .initPart(descriptor, work.directory.device, work.records, options.measure);
     }
 
     return .init(descriptor, work.directory.device, worker.buffer, options.measure, options.filter.hasTimes());
@@ -275,23 +286,18 @@ fn reportUnreadable(worker: *Worker, directory: *const Node, error_code: c_int) 
     switch (@as(std.c.E, @fromBackingInt(@intCast(error_code)))) {
         .MFILE, .NFILE => std.process.fatal("too many open files: raise 'ulimit -n' or lower --threads", .{}),
         .NOENT => {},
-        .ACCES, .PERM, .INVAL => {
-            const parent = directory.maybe_parent orelse unreachable;
-            const path = try parent.formatPath(arena, &worker.path_text, directory.name);
-            try worker.problems.denied.append(arena, try arena.dupe(u8, path));
-        },
+        .ACCES, .PERM, .INVAL => try worker.denied.append(arena, directory),
         else => {
             const message = std.mem.span(strerror(error_code));
             const text = try std.fmt.allocPrint(arena, "{s} (os error {d})", .{ message, error_code });
-            try worker.problems.other.append(arena, text);
+            try worker.failures.append(arena, text);
         },
     }
 }
 
 fn reportMissing(worker: *Worker, directory: *const Node, name: []const u8) !void {
     const arena = worker.arena.allocator();
-    const path = try directory.formatPath(arena, &worker.path_text, name);
-    try worker.problems.missing.append(arena, try arena.dupe(u8, path));
+    try worker.missing.append(arena, .{ .directory = directory, .name = try arena.dupe(u8, name) });
 }
 
 fn isIgnoredRoot(worker: *const Worker, directory: *const Node) bool {
@@ -493,15 +499,15 @@ fn prependPath(worker: *Worker, directory: *const Node, end: usize) PartialPath 
 }
 
 fn mayBeListedTwice(worker: *const Worker, file: Entry) bool {
-    const is_hard_linked = file.link_count > 1 and !worker.scanner.options.counts_every_link;
-    return is_hard_linked or worker.scanner.tracksVisits(file.device);
+    const options = &worker.scanner.options;
+    const shares_inode = file.link_count > 1 or options.mounts.process_devices.contains(file.device);
+    return (shares_inode and !options.counts_every_link) or worker.scanner.tracksVisits(file.device);
 }
 
 fn resolve(descriptor: std.c.fd_t, entry: Entry, options: *const Scanner.Options) Entry.ReadError!Entry {
     const follows_link = options.dereference_links and entry.kind == .symbolic_link;
-    const needs_directory_length = Listing.omits_directory_length and options.measure == .length and entry.kind != .file;
 
-    if (!entry.is_incomplete and !follows_link and !needs_directory_length) {
+    if (!entry.is_incomplete and !follows_link) {
         return entry;
     }
 
@@ -533,6 +539,10 @@ fn offer(worker: *Worker, node: *Node) !void {
         return;
     }
 
+    if (worker.scanner.options.filter.hasPatterns() and node.getSize() == 0) {
+        return worker.empty_matches.append(std.heap.smp_allocator, node);
+    }
+
     if (worker.largest.items.len == worker.largestCapacity()) {
         _ = worker.largest.pop();
     }
@@ -562,10 +572,6 @@ fn isAmongLargest(worker: *const Worker, node: *const Node) bool {
 }
 
 fn largestCapacity(worker: *const Worker) usize {
-    if (worker.scanner.options.filter.hasPatterns()) {
-        return std.math.maxInt(usize);
-    }
-
     return worker.scanner.options.maximum_nodes +| 1;
 }
 
@@ -595,5 +601,6 @@ fn initNode(parent: *Node, entry: Entry, refers_to: Entry.Kind) Node {
         .is_directory = entry.kind == .directory,
         .refers_to = refers_to,
         .hides_children = parent.hides_children,
+        .is_kept = false,
     };
 }

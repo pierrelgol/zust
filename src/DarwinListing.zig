@@ -14,8 +14,6 @@ remaining_entries: usize,
 offset: usize,
 failed_entries: usize,
 
-pub const omits_directory_length = true;
-
 const AttributeSet = extern struct { common: u32, volume: u32, directory: u32, file: u32, fork: u32 };
 const AttributeList = extern struct { bitmap_count: u16, reserved: u16, requested: AttributeSet };
 const NameReference = extern struct { offset: i32, length: u32 };
@@ -30,6 +28,7 @@ const common_file_id = 0x02000000;
 const common_error = 0x20000000;
 const common_returned_attributes = 0x80000000;
 const directory_mount_status = 0x00000004;
+const directory_data_length = 0x00000020;
 const file_link_count = 0x00000001;
 const file_allocated_size = 0x00000004;
 const file_data_length = 0x00000200;
@@ -92,7 +91,7 @@ fn request(listing: *const DarwinListing) AttributeList {
         .requested = .{
             .common = listing.commonAttributes(),
             .volume = 0,
-            .directory = directory_mount_status,
+            .directory = listing.directoryAttributes(),
             .file = file_link_count | listing.sizeAttribute(),
             .fork = 0,
         },
@@ -107,6 +106,14 @@ fn commonAttributes(listing: *const DarwinListing) u32 {
     }
 
     return attributes;
+}
+
+fn directoryAttributes(listing: *const DarwinListing) u32 {
+    if (listing.measure == .length) {
+        return directory_mount_status | directory_data_length;
+    }
+
+    return directory_mount_status;
 }
 
 fn sizeAttribute(listing: *const DarwinListing) u32 {
@@ -145,8 +152,12 @@ fn parseEntry(listing: *DarwinListing) ?Entry {
     const flags = takeReturned(u32, returned.common, common_flags, &cursor);
     const inode = takeReturned(u64, returned.common, common_file_id, &cursor);
     const mount_status = takeReturned(u32, returned.directory, directory_mount_status, &cursor);
+    const directory_length = takeReturned(u64, returned.directory, directory_data_length, &cursor);
     const link_count = takeReturned(u32, returned.file, file_link_count, &cursor);
-    const size = takeReturned(u64, returned.file, listing.sizeAttribute(), &cursor);
+    const file_size = takeReturned(u64, returned.file, listing.sizeAttribute(), &cursor);
+    const size = file_size + directory_length;
+    const has_length = returned.directory & directory_data_length != 0 or returned.file & file_data_length != 0;
+    const lacks_length = listing.measure == .length and !has_length;
     const is_redirected = flags & firmlink_flag != 0 or mount_status & mount_point_status != 0;
     const may_be_capped = listing.measure == .allocated and size >= Entry.minimum_capped_size;
 
@@ -165,7 +176,7 @@ fn parseEntry(listing: *DarwinListing) ?Entry {
     return .{
         .name = name_bytes[0 .. name_reference.length - 1 :0],
         .kind = kind,
-        .is_incomplete = is_redirected or may_be_capped,
+        .is_incomplete = is_redirected or may_be_capped or lacks_length,
         .inode = inode,
         .device = listing.device,
         .link_count = link_count,
