@@ -1,8 +1,8 @@
 # zust
 zust shows what takes up space on a disk, as a tree of the largest files and directories.
 
-It is a rewrite of [dust](https://github.com/bootandy/dust) in Zig. It takes the same options
-and prints the same output, in less time. It runs on macOS and Linux.
+It is a faster rewrite of [dust](https://github.com/bootandy/dust) in Zig, with the same options
+and the same output. It runs on macOS and Linux.
 
     $ zust -d 1 -n 9 lib
     592Ki   ┌── libcxxabi  │█                                         │   0%
@@ -22,7 +22,7 @@ and prints the same output, in less time. It runs on macOS and Linux.
     brew trust --formula pierrelgol/tap/zust
     brew install zust
 
-Homebrew 7 asks for the `trust` line before it installs from a tap that is not its own.
+Homebrew 7 needs the `trust` line for any tap outside its own.
 
 ## Build
 
@@ -78,8 +78,8 @@ Linux on ext4, 20 ARM cores:
 
 ## How it works
 
-Every core runs the same loop: take a directory, list it, keep its subdirectories for later.
-A core with nothing left takes half of another core's directories.
+Every core runs the same loop: take a directory, list it, and keep its subdirectories for
+later. A core that runs out takes half of the directories another core has left.
 
 On macOS, `getattrlistbulk` returns the names and sizes of a whole directory in a few calls.
 On Linux, names come from `getdents64` and sizes from `statx`, and a very large directory is
@@ -94,8 +94,8 @@ the files with several hard links.
 - Warnings and errors are worded differently.
 - With `-L`, dust keeps going round links that lead back to one of their parents and may not
   finish. zust skips those links.
-- When dust picks a random order, for example for the same file given in two paths, zust
-  always picks the same one.
+- In a few cases dust's output changes from run to run, for example when two paths lead to the
+  same file. zust always prints the same thing.
 
 ## License
 
