@@ -7,6 +7,7 @@ pub const Range = struct { u21, u21 };
 pub const word_ranges = parseComptime(@embedFile("unicode/word.txt"));
 pub const decimal_ranges = parseComptime(@embedFile("unicode/decimal.txt"));
 const case_pairs = parseComptime(@embedFile("unicode/folds.txt"));
+const ascii_case_pairs = findAsciiCasePairs();
 const properties = @embedFile("unicode/properties.txt");
 
 pub fn contains(ranges: []const Range, codepoint: u21) bool {
@@ -26,8 +27,27 @@ fn orderRange(codepoint: u21, range: Range) math.Order {
 }
 
 pub fn findCasePairs(codepoint: u21) []const Range {
+    if (codepoint < ascii_case_pairs.len) {
+        return ascii_case_pairs[codepoint];
+    }
+
+    return searchCasePairs(codepoint);
+}
+
+fn searchCasePairs(codepoint: u21) []const Range {
     const first, const last = std.sort.equalRange(Range, &case_pairs, codepoint, orderCasePair);
     return case_pairs[first..last];
+}
+
+fn findAsciiCasePairs() [128][]const Range {
+    @setEvalBranchQuota(100_000);
+    var pairs: [128][]const Range = undefined;
+
+    for (&pairs, 0..) |*codepoint_pairs, codepoint| {
+        codepoint_pairs.* = searchCasePairs(codepoint);
+    }
+
+    return pairs;
 }
 
 fn orderCasePair(codepoint: u21, pair: Range) math.Order {

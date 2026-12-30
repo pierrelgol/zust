@@ -289,21 +289,60 @@ pub fn compile(arena: mem.Allocator, pattern: []const u8) Error!Regex {
     }
 
     var parser: Parser = .{ .arena = arena, .pattern = pattern, .index = 0, .flags = .default, .nesting = 0, .names = .empty };
-    const expression = try parser.parseAlternatives();
+    const parsed_expression = try parser.parseAlternatives();
 
     if (parser.index != pattern.len) {
         return error.InvalidRegex;
     }
 
-    var compiler: Compiler = .{ .arena = arena, .instructions = .empty, .depth = 0 };
-    try compiler.emitExpression(expression);
-    _ = try compiler.emit(.match);
+    _ = try compileExpression(arena, parsed_expression);
+    const expression = try trimOptionalEnds(arena, parsed_expression);
 
     return .{
-        .instructions = compiler.instructions.items,
+        .instructions = try compileExpression(arena, expression),
         .suffix = try findSuffix(arena, expression),
         .required_bytes = try findRequiredBytes(arena, expression),
     };
+}
+
+fn compileExpression(arena: mem.Allocator, expression: Expression) Error![]const Instruction {
+    var compiler: Compiler = .{ .arena = arena, .instructions = .empty, .depth = 0 };
+    try compiler.emitExpression(expression);
+    _ = try compiler.emit(.match);
+    return compiler.instructions.items;
+}
+
+fn trimOptionalEnds(arena: mem.Allocator, expression: Expression) Error!Expression {
+    if (expression != .sequence) {
+        return expression;
+    }
+
+    var parts = try arena.dupe(Expression, expression.sequence);
+
+    while (parts.len > 0 and isOptional(parts[0])) {
+        parts = parts[1..];
+    }
+
+    while (parts.len > 0 and isOptional(parts[parts.len - 1])) {
+        parts = parts[0 .. parts.len - 1];
+    }
+
+    if (parts.len > 0) {
+        limitToMinimum(&parts[0]);
+        limitToMinimum(&parts[parts.len - 1]);
+    }
+
+    return .{ .sequence = parts };
+}
+
+fn isOptional(expression: Expression) bool {
+    return expression == .repetition and expression.repetition.minimum == 0;
+}
+
+fn limitToMinimum(expression: *Expression) void {
+    if (expression.* == .repetition) {
+        expression.repetition.maybe_maximum = expression.repetition.minimum;
+    }
 }
 
 fn findSuffix(arena: mem.Allocator, expression: Expression) Error![]const Class {
@@ -720,7 +759,7 @@ const Parser = struct {
 
         const minimum = try parseCount(minimum_text);
 
-        if (mem.trim(u8, maximum_text, " ").len == 0) {
+        if (maximum_text.len == 0) {
             return .{ minimum, null };
         }
 
@@ -1260,9 +1299,17 @@ const Parser = struct {
 
     fn parseRange(parser: *Parser, first: Class.Item) Error!Class.Item {
         parser.skipIgnored();
-        const remaining = parser.pattern[parser.index..];
+        const start = parser.index;
 
-        if (remaining.len < 2 or remaining[0] != '-' or remaining[1] == ']' or remaining[1] == '-') {
+        if (!parser.takeIf('-')) {
+            return first;
+        }
+
+        parser.skipIgnored();
+        const following = parser.peek() orelse return error.InvalidRegex;
+
+        if (following == ']' or following == '-') {
+            parser.index = start;
             return first;
         }
 
@@ -1270,8 +1317,6 @@ const Parser = struct {
             return error.InvalidRegex;
         }
 
-        parser.index += 1;
-        parser.skipIgnored();
         const last = try parser.classItem(parser.take() orelse return error.InvalidRegex);
 
         if (last != .range or last.range[0] < first.range[0]) {
@@ -1414,6 +1459,9 @@ test "patterns match like the regex crate" {
     try expectMatch(false, "[a-c~~b-d]", "b");
     try expectMatch(true, "\\b{start}cat\\b{end}", "a cat");
     try expectMatch(true, "\\d", "٣");
+    try expectMatch(true, "a*b+c{2,}", "bcc");
+    try expectMatch(false, "a*b+c{2,}", "abc");
+    try expectMatch(false, "a*^b", "ab");
     try expectMatch(true, "é.\\.py$", "aéb.py");
     try expectMatch(false, "é.\\.py$", "é.py");
     try expectMatch(true, "^\\p{Greek}+$", "αβγ");
