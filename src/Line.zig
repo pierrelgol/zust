@@ -46,6 +46,7 @@ pub fn groupTypes(arena: mem.Allocator, types: []Line, maximum_lines: usize, mea
             .size = combineSizes(types[kept_count..], measure),
             .children = &.{},
         });
+
         mem.sortUnstable(Line, lines.items, {}, isBefore);
     }
 
@@ -81,6 +82,7 @@ test "the smallest file types are grouped" {
         .{ .name = ".c", .size = 3, .children = &.{} },
         .{ .name = ".d", .size = 2, .children = &.{} },
     };
+
     const total = try groupTypes(arena, &types, 2, .allocated);
     try std.testing.expectEqual(10, total.size);
     try std.testing.expectEqualStrings(others_name, total.children[0].name);

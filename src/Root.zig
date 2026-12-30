@@ -1,6 +1,7 @@
 const std = @import("std");
 const mem = std.mem;
 
+const Args = @import("Args.zig");
 const Entry = @import("Entry.zig");
 const paths = @import("paths.zig");
 
@@ -8,6 +9,44 @@ const Root = @This();
 
 entry: Entry,
 real_path: []const u8,
+
+pub fn find(arena: mem.Allocator, given: []const []const u8, measure: Entry.Measure, missing: *Args.StringList) ![]const Root {
+    var roots: std.ArrayList(Root) = .empty;
+
+    for (given) |path| {
+        if (mem.findScalar(u8, path, 0) != null) {
+            try missing.append(arena, path);
+            continue;
+        }
+
+        const path_z = try arena.dupeSentinel(u8, path, 0);
+        const entry = Entry.read(std.c.AT.FDCWD, path_z, true, measure) catch
+            Entry.read(std.c.AT.FDCWD, path_z, false, measure) catch {
+            try missing.append(arena, path);
+            continue;
+        };
+
+        if (entry.kind != .directory and entry.kind != .file) {
+            try missing.append(arena, path);
+        }
+
+        try roots.append(arena, .{
+            .entry = entry,
+            .real_path = try findRealPath(arena, path),
+        });
+    }
+
+    return keepOutermost(roots.items);
+}
+
+fn findRealPath(arena: mem.Allocator, path: []const u8) ![]const u8 {
+    if (try paths.resolveLinks(arena, path)) |real_path| {
+        return real_path;
+    }
+
+    const real_parent = try paths.resolveLinks(arena, std.fs.path.dirname(path) orelse ".") orelse return path;
+    return std.fs.path.join(arena, &.{ real_parent, std.fs.path.basename(path) });
+}
 
 fn isBefore(_: void, left: Root, right: Root) bool {
     return paths.order(left.real_path, right.real_path) == .lt;

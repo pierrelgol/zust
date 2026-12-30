@@ -8,12 +8,13 @@ const Filter = @import("Filter.zig");
 const Line = @import("Line.zig");
 const Mounts = @import("Mounts.zig");
 const Node = @import("Node.zig");
+const ScanOptions = @import("ScanOptions.zig");
 const Worker = @import("Worker.zig");
 
 const Scanner = @This();
 
 io: Io,
-options: Options,
+options: ScanOptions,
 progress: std.Progress.Node,
 total: *Node,
 workers: []Worker,
@@ -40,34 +41,6 @@ pub const Identity = struct {
     pub const Set = std.AutoHashMapUnmanaged(Identity, void);
 };
 
-const maximum_label_distance = 10;
-
-const Credits = std.AutoArrayHashMapUnmanaged(*Node, u64);
-
-pub const Options = struct {
-    measure: Entry.Measure,
-    counts_every_link: bool,
-    dereference_links: bool,
-    skips_hidden: bool,
-    selection: Selection,
-    groups_types: bool,
-    labels_roots: bool,
-    maximum_depth: u32,
-    maximum_nodes: usize,
-    maybe_minimum_size: ?u64,
-    lists_denied: bool,
-    maybe_allowed_devices: ?DeviceSet,
-    filter: Filter,
-    ignored_names: Names,
-    ignored_paths: std.StringHashMapUnmanaged(void),
-    ignored_roots: Identity.Set,
-    collapsed_names: Names,
-    firmlink_targets: Identity.Set,
-    mounts: Mounts,
-};
-
-pub const Selection = enum { everything, directories, files };
-
 pub const Names = std.AutoHashMapUnmanaged(Identity, std.StringHashMapUnmanaged(void));
 
 pub const Problems = struct {
@@ -84,6 +57,11 @@ pub const Result = struct {
 };
 
 const Labels = std.AutoHashMapUnmanaged(*const Node, []const u8);
+const Credits = std.AutoArrayHashMapUnmanaged(*Node, u64);
+const Subdirectories = std.AutoHashMapUnmanaged(*Node, std.ArrayList(*Node));
+const Listed = struct { directory: *Node, parent: *Node };
+
+const maximum_label_distance = 10;
 
 pub fn scan(
     arena: mem.Allocator,
@@ -91,7 +69,7 @@ pub fn scan(
     progress: std.Progress.Node,
     roots: []const Entry,
     worker_count: usize,
-    options: Options,
+    options: ScanOptions,
 ) !Result {
     assert(worker_count > 0);
 
@@ -109,7 +87,6 @@ pub fn scan(
         .device = 0,
         .descriptor = std.c.AT.FDCWD,
         .child_count = .init(0),
-        .is_directory = true,
         .refers_to = .directory,
         .hides_children = false,
         .is_kept = false,
@@ -356,17 +333,7 @@ fn collect(scanner: *Scanner, arena: mem.Allocator, root_nodes: []const *Node) !
     }
 
     if (options.selection == .files) {
-        const children = try arena.alloc(Line, largest.len);
-
-        for (largest, children) |node, *child| {
-            child.* = try buildLine(arena, node, &labels);
-        }
-
-        mem.sortUnstable(Line, children, {}, Line.isBefore);
-        return .{
-            .root = .{ .name = root.name, .size = root.getSize(), .children = children },
-            .problems = problems,
-        };
+        return .{ .root = try buildFlatLine(arena, root, largest, &labels), .problems = problems };
     }
 
     for (largest) |node| {
@@ -376,6 +343,17 @@ fn collect(scanner: *Scanner, arena: mem.Allocator, root_nodes: []const *Node) !
     }
 
     return .{ .root = try buildLine(arena, root, &labels), .problems = problems };
+}
+
+fn buildFlatLine(arena: mem.Allocator, root: *const Node, files: []const *Node, labels: *const Labels) !Line {
+    const children = try arena.alloc(Line, files.len);
+
+    for (files, children) |file, *child| {
+        child.* = try buildLine(arena, file, labels);
+    }
+
+    mem.sortUnstable(Line, children, {}, Line.isBefore);
+    return .{ .name = root.name, .size = root.getSize(), .children = children };
 }
 
 fn keepLargest(scanner: *const Scanner, arena: mem.Allocator, displayed: []*Node, root: *const Node) ![]const *Node {
@@ -469,7 +447,7 @@ fn collectTypes(scanner: *const Scanner, arena: mem.Allocator) ![]Line {
 }
 
 fn creditDirectories(scanner: *Scanner, arena: mem.Allocator, links: *std.ArrayList(*Node), displayed: *std.ArrayList(*Node)) !void {
-    var subdirectories: std.AutoHashMapUnmanaged(*Node, std.ArrayList(*Node)) = .empty;
+    var subdirectories: Subdirectories = .empty;
 
     for (scanner.workers) |*worker| {
         for (worker.directories.items) |directory| {
@@ -528,29 +506,17 @@ fn filterAttached(scanner: *Scanner, directories: []const *Node, links: *std.Arr
     links.shrinkRetainingCapacity(kept_count);
 }
 
-const Listed = struct { directory: *Node, parent: *Node };
-
-fn pushListed(
-    arena: mem.Allocator,
-    pending: *std.ArrayList(Listed),
-    parent: *Node,
-    subdirectories: *const std.AutoHashMapUnmanaged(*Node, std.ArrayList(*Node)),
-) !void {
+fn pushListed(arena: mem.Allocator, pending: *std.ArrayList(Listed), parent: *Node, subdirectories: *const Subdirectories) !void {
     const children = subdirectories.get(parent) orelse return;
     mem.sort(*Node, children.items, {}, Node.isSiblingVisitedBefore);
-    var index = children.items.len;
+    var remaining = mem.reverseIterator(children.items);
 
-    while (index > 0) {
-        index -= 1;
-        try pending.append(arena, .{ .directory = children.items[index], .parent = parent });
+    while (remaining.next()) |directory| {
+        try pending.append(arena, .{ .directory = directory, .parent = parent });
     }
 }
 
-fn attachInVisitOrder(
-    scanner: *const Scanner,
-    arena: mem.Allocator,
-    subdirectories: *const std.AutoHashMapUnmanaged(*Node, std.ArrayList(*Node)),
-) ![]const *Node {
+fn attachInVisitOrder(scanner: *const Scanner, arena: mem.Allocator, subdirectories: *const Subdirectories) ![]const *Node {
     var ordered: std.ArrayList(*Node) = .empty;
     var attached: std.AutoHashMapUnmanaged(*Node, void) = .empty;
     var pending: std.ArrayList(Listed) = .empty;
@@ -566,7 +532,7 @@ fn attachInVisitOrder(
         }
 
         directory.name = listed.directory.name;
-        directory.hides_children = scanner.isCollapsed(listed.parent, directory.name);
+        directory.hides_children = isNamed(&scanner.options.collapsed_names, listed.parent, directory.name);
         directory.attach(listed.parent);
         try ordered.append(arena, directory);
         try pushListed(arena, &pending, directory, subdirectories);
@@ -576,11 +542,9 @@ fn attachInVisitOrder(
 }
 
 fn offerAttached(scanner: *const Scanner, arena: mem.Allocator, ordered: []const *Node, displayed: *std.ArrayList(*Node)) !void {
-    var index = ordered.len;
+    var remaining = mem.reverseIterator(ordered);
 
-    while (index > 0) {
-        index -= 1;
-        const directory = ordered[index];
+    while (remaining.next()) |directory| {
         const parent = directory.maybe_parent orelse unreachable;
         parent.absorb(directory.getSize(), scanner.options.measure);
     }
@@ -644,17 +608,7 @@ fn creditLinks(scanner: *Scanner, arena: mem.Allocator, links: []*Node, displaye
         try scanner.addCredit(arena, &credits_by_depth.items[parent.depth], parent, link.getSize());
     }
 
-    while (credits_by_depth.pop()) |credits| {
-        for (credits.keys(), credits.values()) |directory, credit| {
-            directory.absorb(credit, options.measure);
-            const parent = directory.maybe_parent orelse continue;
-            try scanner.addCredit(arena, &credits_by_depth.items[parent.depth], parent, credit);
-
-            if (scanner.isDisplayable(directory)) {
-                try displayed.append(arena, directory);
-            }
-        }
-    }
+    try scanner.creditAncestors(arena, &credits_by_depth, displayed);
 
     for (emptied.items) |directory| {
         if (directory != scanner.total and scanner.isDisplayable(directory)) {
@@ -663,13 +617,23 @@ fn creditLinks(scanner: *Scanner, arena: mem.Allocator, links: []*Node, displaye
     }
 }
 
+fn creditAncestors(scanner: *const Scanner, arena: mem.Allocator, credits_by_depth: *std.ArrayList(Credits), displayed: *std.ArrayList(*Node)) !void {
+    while (credits_by_depth.pop()) |credits| {
+        for (credits.keys(), credits.values()) |directory, credit| {
+            directory.absorb(credit, scanner.options.measure);
+            const parent = directory.maybe_parent orelse continue;
+            try scanner.addCredit(arena, &credits_by_depth.items[parent.depth], parent, credit);
+
+            if (scanner.isDisplayable(directory)) {
+                try displayed.append(arena, directory);
+            }
+        }
+    }
+}
+
 fn addCredit(scanner: *const Scanner, arena: mem.Allocator, credits: *Credits, directory: *Node, size: u64) !void {
     const credit = try credits.getOrPutValue(arena, directory, 0);
     credit.value_ptr.* = scanner.options.measure.combine(credit.value_ptr.*, size);
-}
-
-pub fn isCollapsed(scanner: *const Scanner, directory: *const Node, name: []const u8) bool {
-    return isNamed(&scanner.options.collapsed_names, directory, name);
 }
 
 pub fn isNamed(names: *const Names, directory: *const Node, name: []const u8) bool {
@@ -708,7 +672,7 @@ pub fn isDisplayable(scanner: *const Scanner, node: *const Node) bool {
 
 const testing = std.testing;
 
-const test_options: Options = .{
+const test_options: ScanOptions = .{
     .measure = .allocated,
     .counts_every_link = false,
     .dereference_links = false,
@@ -730,7 +694,7 @@ const test_options: Options = .{
     .mounts = .empty,
 };
 
-fn scanForTest(arena: mem.Allocator, directory: Io.Dir, root_names: []const [:0]const u8, options: Options) !Result {
+fn scanForTest(arena: mem.Allocator, directory: Io.Dir, root_names: []const [:0]const u8, options: ScanOptions) !Result {
     const roots = try arena.alloc(Entry, root_names.len);
 
     for (root_names, roots) |name, *root| {

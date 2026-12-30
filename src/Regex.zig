@@ -114,6 +114,27 @@ const Assertion = enum {
     word_end,
 };
 
+const Position = struct {
+    maybe_previous: ?u21,
+    maybe_next: ?u21,
+
+    fn satisfies(position: Position, assertion: Assertion) bool {
+        const is_after_word = isWord(position.maybe_previous);
+        const is_before_word = isWord(position.maybe_next);
+
+        return switch (assertion) {
+            .text_start => position.maybe_previous == null,
+            .text_end => position.maybe_next == null,
+            .line_start => position.maybe_previous == null or position.maybe_previous == '\n',
+            .line_end => position.maybe_next == null or position.maybe_next == '\n',
+            .word_boundary => is_after_word != is_before_word,
+            .no_word_boundary => is_after_word == is_before_word,
+            .word_start => !is_after_word and is_before_word,
+            .word_end => is_after_word and !is_before_word,
+        };
+    }
+};
+
 const Class = struct {
     items: []const Item,
     is_negated: bool,
@@ -306,27 +327,6 @@ fn follow(regex: *const Regex, allocator: mem.Allocator, scratch: *Scratch, star
 
     return false;
 }
-
-const Position = struct {
-    maybe_previous: ?u21,
-    maybe_next: ?u21,
-
-    fn satisfies(position: Position, assertion: Assertion) bool {
-        const is_after_word = isWord(position.maybe_previous);
-        const is_before_word = isWord(position.maybe_next);
-
-        return switch (assertion) {
-            .text_start => position.maybe_previous == null,
-            .text_end => position.maybe_next == null,
-            .line_start => position.maybe_previous == null or position.maybe_previous == '\n',
-            .line_end => position.maybe_next == null or position.maybe_next == '\n',
-            .word_boundary => is_after_word != is_before_word,
-            .no_word_boundary => is_after_word == is_before_word,
-            .word_start => !is_after_word and is_before_word,
-            .word_end => is_after_word and !is_before_word,
-        };
-    }
-};
 
 fn isWord(maybe_codepoint: ?u21) bool {
     const codepoint = maybe_codepoint orelse return false;

@@ -6,6 +6,7 @@ const Entry = @import("Entry.zig");
 const Line = @import("Line.zig");
 const Node = @import("Node.zig");
 const Regex = @import("Regex.zig");
+const ScanOptions = @import("ScanOptions.zig");
 const Scanner = @import("Scanner.zig");
 const paths = @import("paths.zig");
 
@@ -263,6 +264,7 @@ fn scanDirectory(worker: *Worker, work: Scanner.Work) !void {
             try worker.reportUnreadable(directory, std.c._errno().*);
             break;
         };
+
         const entry = maybe_entry orelse break;
         files_size = options.measure.combine(files_size, try worker.visit(descriptor, directory, entry));
         try worker.splitWithIdle(directory, &listing);
@@ -348,8 +350,6 @@ fn visit(worker: *Worker, descriptor: std.c.fd_t, directory: *Node, listed_entry
         return 0;
     };
 
-    const identity: Scanner.Identity = .{ .device = entry.device, .inode = entry.inode };
-
     if (options.maybe_allowed_devices) |allowed_devices| {
         if (!allowed_devices.contains(entry.device)) {
             return 0;
@@ -367,15 +367,10 @@ fn visit(worker: *Worker, descriptor: std.c.fd_t, directory: *Node, listed_entry
     }
 
     if (entry.kind == .directory) {
-        if (!listed_entry.is_incomplete and options.firmlink_targets.contains(identity)) {
-            return 0;
-        }
+        const identity: Scanner.Identity = .{ .device = entry.device, .inode = entry.inode };
 
-        const node = try worker.createNode(directory, entry, refers_to);
-        directory.addChild();
-
-        if (try worker.record(node)) {
-            try worker.pending.pushBack(std.heap.smp_allocator, node);
+        if (listed_entry.is_incomplete or !options.firmlink_targets.contains(identity)) {
+            try worker.visitDirectory(directory, entry, refers_to);
         }
 
         return 0;
@@ -391,7 +386,20 @@ fn visit(worker: *Worker, descriptor: std.c.fd_t, directory: *Node, listed_entry
         }
     }
 
-    if (options.selection == .files) {
+    return worker.visitFile(directory, entry, refers_to);
+}
+
+fn visitDirectory(worker: *Worker, parent: *Node, entry: Entry, refers_to: Entry.Kind) !void {
+    const node = try worker.createNode(parent, entry, refers_to);
+    parent.addChild();
+
+    if (try worker.record(node)) {
+        try worker.pending.pushBack(std.heap.smp_allocator, node);
+    }
+}
+
+fn visitFile(worker: *Worker, directory: *Node, entry: Entry, refers_to: Entry.Kind) !u64 {
+    if (worker.scanner.options.selection == .files) {
         directory.addChild();
     }
 
@@ -434,7 +442,7 @@ pub fn passesPatterns(worker: *Worker, directory: *const Node, name: []const u8)
     return worker.scanner.options.filter.allowsPath(arena, &worker.regex_scratch, path);
 }
 
-fn referredKind(descriptor: std.c.fd_t, entry: Entry, options: *const Scanner.Options) Entry.Kind {
+fn referredKind(descriptor: std.c.fd_t, entry: Entry, options: *const ScanOptions) Entry.Kind {
     const needs_target = options.selection == .directories or options.groups_types or options.filter.isActive();
 
     if (entry.kind != .symbolic_link or !needs_target) {
@@ -504,7 +512,7 @@ fn mayBeListedTwice(worker: *const Worker, file: Entry) bool {
     return (shares_inode and !options.counts_every_link) or worker.scanner.tracksVisits(file.device);
 }
 
-fn resolve(descriptor: std.c.fd_t, entry: Entry, options: *const Scanner.Options) Entry.ReadError!Entry {
+fn resolve(descriptor: std.c.fd_t, entry: Entry, options: *const ScanOptions) Entry.ReadError!Entry {
     const follows_link = options.dereference_links and entry.kind == .symbolic_link;
 
     if (!entry.is_incomplete and !follows_link) {
@@ -580,7 +588,7 @@ fn createNode(worker: *Worker, parent: *Node, entry: Entry, refers_to: Entry.Kin
     const node = try arena.create(Node);
     node.* = initNode(parent, entry, refers_to);
     node.name = try arena.dupeSentinel(u8, entry.name, 0);
-    node.hides_children = parent.hides_children or worker.scanner.isCollapsed(parent, entry.name);
+    node.hides_children = parent.hides_children or Scanner.isNamed(&worker.scanner.options.collapsed_names, parent, entry.name);
     return node;
 }
 
@@ -598,7 +606,6 @@ fn initNode(parent: *Node, entry: Entry, refers_to: Entry.Kind) Node {
         .device = entry.device,
         .descriptor = -1,
         .child_count = .init(0),
-        .is_directory = entry.kind == .directory,
         .refers_to = refers_to,
         .hides_children = parent.hides_children,
         .is_kept = false,

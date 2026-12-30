@@ -4,6 +4,8 @@ const heap = std.heap;
 const math = std.math;
 const process = std.process;
 
+const Entry = @import("Entry.zig");
+
 const Args = @This();
 
 depth: u32,
@@ -44,24 +46,9 @@ maybe_ctime: ?[]const u8,
 maybe_files0_from: ?[]const u8,
 maybe_files_from: ?[]const u8,
 collapse: StringList,
-maybe_filetime: ?FileTime,
+maybe_filetime: ?Entry.Measure,
 maybe_information: ?Information,
 paths: StringList,
-
-pub const FileTime = enum {
-    accessed,
-    changed,
-    modified,
-
-    const names: std.StaticStringMap(FileTime) = .initComptime(.{
-        .{ "a", .accessed },
-        .{ "accessed", .accessed },
-        .{ "c", .changed },
-        .{ "changed", .changed },
-        .{ "m", .modified },
-        .{ "modified", .modified },
-    });
-};
 
 pub const Information = enum { help, version };
 
@@ -158,6 +145,15 @@ pub const OutputFormat = enum {
         };
     }
 };
+
+const filetime_names: std.StaticStringMap(Entry.Measure) = .initComptime(.{
+    .{ "a", .accessed },
+    .{ "accessed", .accessed },
+    .{ "c", .changed },
+    .{ "changed", .changed },
+    .{ "m", .modified },
+    .{ "modified", .modified },
+});
 
 pub const usage =
     \\usage: zust [options] [path...]
@@ -409,6 +405,22 @@ pub fn minimumSize(args: *const Args) !?u64 {
     return try math.mul(u64, count, try unitSizeFromSuffix(text[digit_count..]));
 }
 
+pub fn measure(args: *const Args) Entry.Measure {
+    if (args.filecount) {
+        return .count;
+    }
+
+    if (args.maybe_filetime) |filetime| {
+        return filetime;
+    }
+
+    if (args.apparent_size) {
+        return .length;
+    }
+
+    return .allocated;
+}
+
 fn unitSizeFromSuffix(suffix: []const u8) !u64 {
     for (suffix) |byte| {
         if (byte < 128 and byte != '_' and !std.ascii.isAlphanumeric(byte)) {
@@ -425,6 +437,7 @@ fn unitSizeFromSuffix(suffix: []const u8) !u64 {
         'p' => 5,
         else => return error.InvalidValue,
     };
+
     var base: u64 = 1000;
 
     if (suffix.len == 1 or mem.findAny(u8, suffix, "iI") != null) {
@@ -494,7 +507,7 @@ fn setValue(args: *Args, arena: mem.Allocator, option: Option, value: []const u8
         .@"files0-from" => args.maybe_files0_from = value,
         .@"files-from" => args.maybe_files_from = value,
         .collapse => try args.collapse.append(arena, value),
-        .filetime => args.maybe_filetime = FileTime.names.get(value) orelse return error.InvalidValue,
+        .filetime => args.maybe_filetime = filetime_names.get(value) orelse return error.InvalidValue,
         else => unreachable,
     }
 }

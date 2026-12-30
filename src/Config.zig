@@ -1,23 +1,21 @@
 const std = @import("std");
 const mem = std.mem;
 const math = std.math;
+const process = std.process;
+const Io = std.Io;
 
 const Args = @import("Args.zig");
+const input = @import("input.zig");
 
 const Config = @This();
+
+const log = std.log.scoped(.zust);
 
 arena: mem.Allocator,
 text: []const u8,
 index: usize,
 
 pub const Error = error{ InvalidConfig, OutOfMemory };
-
-const Value = union(enum) {
-    boolean: bool,
-    integer: u64,
-    text: []const u8,
-    list: Args.StringList,
-};
 
 const Setting = enum {
     @"display-full-paths",
@@ -49,6 +47,41 @@ const Setting = enum {
     @"invert-filter",
 };
 
+pub fn read(arena: mem.Allocator, io: Io, environment: *const process.Environ.Map, maybe_path: ?[]const u8) !Args {
+    if (maybe_path) |path| {
+        const text = input.readText(arena, io, path) catch |err| {
+            log.warn("cannot read config file {s}: {t}", .{ path, err });
+            return .empty;
+        };
+
+        return parse(arena, text) catch |err| {
+            log.warn("ignoring config file {s}: {t}", .{ path, err });
+            return .empty;
+        };
+    }
+
+    const home = environment.get("HOME") orelse return .empty;
+    var config_home: []const u8 = try std.fs.path.join(arena, &.{ home, ".config" });
+
+    if (environment.get("XDG_CONFIG_HOME")) |path| {
+        if (std.fs.path.isAbsolute(path)) {
+            config_home = path;
+        }
+    }
+
+    const locations = [_][]const u8{
+        try std.fs.path.join(arena, &.{ home, ".dust.toml" }),
+        try std.fs.path.join(arena, &.{ config_home, "dust", "config.toml" }),
+    };
+
+    for (locations) |path| {
+        const text = input.readText(arena, io, path) catch continue;
+        return parse(arena, text) catch continue;
+    }
+
+    return .empty;
+}
+
 pub fn parse(arena: mem.Allocator, text: []const u8) Error!Args {
     var args: Args = .empty;
     var config: Config = .{ .arena = arena, .text = text, .index = 0 };
@@ -73,71 +106,43 @@ pub fn parse(arena: mem.Allocator, text: []const u8) Error!Args {
 
         try config.expect('=');
         config.skipSpaces();
-        try apply(&args, setting, try config.parseValue());
+        try config.apply(&args, setting);
         try config.expectLineEnd();
     }
 
     return args;
 }
 
-fn apply(args: *Args, setting: Setting, value: Value) Error!void {
+fn apply(config: *Config, args: *Args, setting: Setting) Error!void {
     switch (setting) {
-        .@"display-full-paths" => args.full_paths = try booleanFrom(value),
-        .@"display-apparent-size" => args.apparent_size = try booleanFrom(value),
-        .reverse => args.reverse = try booleanFrom(value),
-        .@"no-colors" => args.no_colors = try booleanFrom(value),
-        .@"force-colors" => args.force_colors = try booleanFrom(value),
-        .dim => args.dim = try booleanFrom(value),
-        .@"no-bars" => args.no_percent_bars = try booleanFrom(value),
-        .@"skip-total" => args.skip_total = try booleanFrom(value),
-        .@"screen-reader" => args.screen_reader = try booleanFrom(value),
-        .@"ignore-hidden" => args.ignore_hidden = try booleanFrom(value),
-        .@"limit-filesystem" => args.limit_filesystem = try booleanFrom(value),
-        .@"output-format" => args.maybe_output_format = .parsePrefix(try textFrom(value)),
-        .@"min-size" => args.maybe_min_size = try textFrom(value),
-        .@"only-dir" => args.only_dir = try booleanFrom(value),
-        .@"only-file" => args.only_file = try booleanFrom(value),
-        .@"disable-progress" => args.no_progress = try booleanFrom(value),
-        .depth => args.depth = Args.clampDepth(try integerFrom(value)),
-        .@"bars-on-right" => args.bars_on_right = try booleanFrom(value),
-        .threads => args.threads = math.lossyCast(u32, try integerFrom(value)),
-        .@"output-json" => args.output_json = try booleanFrom(value),
-        .@"print-errors" => args.print_errors = try booleanFrom(value),
-        .@"files0-from" => args.maybe_files0_from = try textFrom(value),
-        .@"number-of-lines" => args.maybe_number_of_lines = math.lossyCast(usize, try integerFrom(value)),
-        .@"files-from" => args.maybe_files_from = try textFrom(value),
-        .collapse => args.collapse = try listFrom(value),
-        .@"ignore-directory" => args.ignore_directory = try listFrom(value),
-        .@"invert-filter" => args.invert_filter = try listFrom(value),
+        .@"display-full-paths" => args.full_paths = try config.parseBoolean(),
+        .@"display-apparent-size" => args.apparent_size = try config.parseBoolean(),
+        .reverse => args.reverse = try config.parseBoolean(),
+        .@"no-colors" => args.no_colors = try config.parseBoolean(),
+        .@"force-colors" => args.force_colors = try config.parseBoolean(),
+        .dim => args.dim = try config.parseBoolean(),
+        .@"no-bars" => args.no_percent_bars = try config.parseBoolean(),
+        .@"skip-total" => args.skip_total = try config.parseBoolean(),
+        .@"screen-reader" => args.screen_reader = try config.parseBoolean(),
+        .@"ignore-hidden" => args.ignore_hidden = try config.parseBoolean(),
+        .@"limit-filesystem" => args.limit_filesystem = try config.parseBoolean(),
+        .@"output-format" => args.maybe_output_format = .parsePrefix(try config.parseText()),
+        .@"min-size" => args.maybe_min_size = try config.parseText(),
+        .@"only-dir" => args.only_dir = try config.parseBoolean(),
+        .@"only-file" => args.only_file = try config.parseBoolean(),
+        .@"disable-progress" => args.no_progress = try config.parseBoolean(),
+        .depth => args.depth = Args.clampDepth(try config.parseInteger()),
+        .@"bars-on-right" => args.bars_on_right = try config.parseBoolean(),
+        .threads => args.threads = math.lossyCast(u32, try config.parseInteger()),
+        .@"output-json" => args.output_json = try config.parseBoolean(),
+        .@"print-errors" => args.print_errors = try config.parseBoolean(),
+        .@"files0-from" => args.maybe_files0_from = try config.parseText(),
+        .@"number-of-lines" => args.maybe_number_of_lines = math.lossyCast(usize, try config.parseInteger()),
+        .@"files-from" => args.maybe_files_from = try config.parseText(),
+        .collapse => args.collapse = try config.parseList(),
+        .@"ignore-directory" => args.ignore_directory = try config.parseList(),
+        .@"invert-filter" => args.invert_filter = try config.parseList(),
     }
-}
-
-fn booleanFrom(value: Value) Error!bool {
-    return switch (value) {
-        .boolean => |boolean| boolean,
-        else => error.InvalidConfig,
-    };
-}
-
-fn integerFrom(value: Value) Error!u64 {
-    return switch (value) {
-        .integer => |integer| integer,
-        else => error.InvalidConfig,
-    };
-}
-
-fn textFrom(value: Value) Error![]const u8 {
-    return switch (value) {
-        .text => |text| text,
-        else => error.InvalidConfig,
-    };
-}
-
-fn listFrom(value: Value) Error!Args.StringList {
-    return switch (value) {
-        .list => |list| list,
-        else => error.InvalidConfig,
-    };
 }
 
 fn parseKey(config: *Config) Error![]const u8 {
@@ -148,32 +153,26 @@ fn parseKey(config: *Config) Error![]const u8 {
     return config.takeWord();
 }
 
-fn parseValue(config: *Config) Error!Value {
-    const first = config.peek() orelse return error.InvalidConfig;
-
-    if (first == '"' or first == '\'') {
-        return .{ .text = try config.parseText() };
-    }
-
-    if (first == '[') {
-        return .{ .list = try config.parseList() };
-    }
-
-    if (first == '+') {
-        config.index += 1;
-    }
-
+fn parseBoolean(config: *Config) Error!bool {
     const word = try config.takeWord();
 
     if (mem.eql(u8, word, "true")) {
-        return .{ .boolean = true };
+        return true;
     }
 
     if (mem.eql(u8, word, "false")) {
-        return .{ .boolean = false };
+        return false;
     }
 
-    return .{ .integer = std.fmt.parseInt(u64, word, 0) catch return error.InvalidConfig };
+    return error.InvalidConfig;
+}
+
+fn parseInteger(config: *Config) Error!u64 {
+    if (config.peek() == '+') {
+        config.index += 1;
+    }
+
+    return std.fmt.parseInt(u64, try config.takeWord(), 0) catch return error.InvalidConfig;
 }
 
 fn parseList(config: *Config) Error!Args.StringList {
@@ -419,7 +418,7 @@ test "invalid settings are rejected" {
     var arena_allocator: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_allocator.deinit();
 
-    for ([_][]const u8{ "depth", "depth = ", "depth = \"3\"", "dim = 1", "collapse = [\"a\"", "min-size = \"a", "dim = true false" }) |text| {
+    for ([_][]const u8{ "depth", "depth = ", "depth = \"3\"", "dim = 1", "dim = +true", "collapse = [\"a\"", "min-size = \"a", "dim = true false" }) |text| {
         try std.testing.expectError(error.InvalidConfig, parse(arena_allocator.allocator(), text));
     }
 }

@@ -85,10 +85,10 @@ const Suffix = struct {
     maybe_style: ?Style,
 };
 
-const Indicator = enum { no, fi, di, ln, pi, so, bd, cd, do, @"or", mi, su, sg, st, ow, tw, ex, mh };
+const Indicator = enum { no, fi, di, pi, so, bd, cd, @"or", mi, su, sg, st, ow, tw, ex, mh };
 
 const default_colors = "ex=01;32:sg=30;43:su=37;41:di=01;34:st=37;44:ow=34;42:tw=30;42:" ++
-    "ln=01;36:bd=01;33:cd=01;33:do=01;35:pi=33:so=01;35:";
+    "bd=01;33:cd=01;33:pi=33:so=01;35:";
 
 pub fn init(arena: mem.Allocator, maybe_text: ?[]const u8) !Colors {
     var suffixes: std.ArrayList(Suffix) = .empty;
@@ -203,7 +203,6 @@ fn styleForIndicator(colors: *const Colors, indicator: Indicator) ?Style {
     const fallback: Indicator = switch (indicator) {
         .su, .sg, .ex, .mh => .fi,
         .tw, .ow, .st => .di,
-        .@"or" => .ln,
         .mi => .@"or",
         else => indicator,
     };
@@ -220,12 +219,9 @@ fn styleForIndicator(colors: *const Colors, indicator: Indicator) ?Style {
 }
 
 fn styleForSuffix(colors: *const Colors, name: []const u8) ?Style {
-    var index = colors.suffixes.len;
+    var suffixes = mem.reverseIterator(colors.suffixes);
 
-    while (index > 0) {
-        index -= 1;
-        const suffix = colors.suffixes[index];
-
+    while (suffixes.next()) |suffix| {
         if (mem.endsWith(u8, name, suffix.text)) {
             return suffix.maybe_style;
         }
@@ -240,12 +236,9 @@ fn styleForSuffix(colors: *const Colors, name: []const u8) ?Style {
 
 fn dependsOnCase(colors: *const Colors, text: []const u8) bool {
     var maybe_last: ?Suffix = null;
-    var index = colors.suffixes.len;
+    var suffixes = mem.reverseIterator(colors.suffixes);
 
-    while (index > 0) {
-        index -= 1;
-        const suffix = colors.suffixes[index];
-
+    while (suffixes.next()) |suffix| {
         if (!std.ascii.eqlIgnoreCase(suffix.text, text)) {
             continue;
         }
@@ -255,7 +248,7 @@ fn dependsOnCase(colors: *const Colors, text: []const u8) bool {
             continue;
         };
 
-        if (colors.isLastOccurrence(index) and !std.meta.eql(last.maybe_style, suffix.maybe_style)) {
+        if (colors.isLastOccurrence(suffixes.index) and !std.meta.eql(last.maybe_style, suffix.maybe_style)) {
             return true;
         }
     }

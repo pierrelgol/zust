@@ -12,11 +12,10 @@ const CalendarTime = extern struct {
     year_day: c_int,
     is_daylight_saving: c_int,
     utc_offset: c_long,
-    zone_name: ?[*:0]const u8,
+    maybe_zone_name: ?[*:0]const u8,
 };
 
 pub const day_seconds = 24 * 60 * 60;
-pub const text_width = 19;
 
 const first_year = 1900;
 
@@ -54,7 +53,7 @@ pub fn format(buffer: []u8, seconds: u64) ![]const u8 {
 test "midnight starts the current day" {
     var buffer: [32]u8 = undefined;
     const text = try format(&buffer, @intCast(midnight()));
-    try std.testing.expectEqual(text_width, text.len);
+    try std.testing.expectEqual(19, text.len);
     try std.testing.expectEqualStrings("T00:00:00", text[10..]);
     try std.testing.expect(time(null) - midnight() < 2 * day_seconds);
 }

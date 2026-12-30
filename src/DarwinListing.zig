@@ -167,6 +167,7 @@ fn parseEntry(listing: *DarwinListing) ?Entry {
         vnode_symbolic_link => .symbolic_link,
         else => .other,
     };
+
     const times: Entry.Times = .{
         .accessed = accessed_time.sec,
         .changed = changed_time.sec,

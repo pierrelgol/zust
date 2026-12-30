@@ -24,7 +24,7 @@ pub const Options = struct {
     measure: Entry.Measure,
     maybe_output_format: ?Args.OutputFormat,
     terminal_width: usize,
-    maybe_colors: ?*const Colors,
+    maybe_colors: ?Colors,
     full_paths: bool,
     largest_first: bool,
     skip_total: bool,
@@ -177,7 +177,7 @@ fn drawChildren(report: *Report, line: Line, bar: []const Cell, level: usize) er
     const count = line.children.len;
 
     for (0..count) |index| {
-        const child_index = report.childIndex(index, count);
+        const child_index = directedIndex(index, count, !report.options.largest_first);
 
         try report.drawLine(line.children[child_index], .{
             .parent_bar = bar,
@@ -276,9 +276,12 @@ fn writeName(report: *Report, line: Line, indent_width: usize) !void {
 }
 
 fn findStyle(report: *const Report, line: Line) !?Colors.Style {
-    const colors = report.options.maybe_colors orelse return null;
-    const path = try report.arena.dupeSentinel(u8, line.name, 0);
-    return colors.styleFor(std.fs.path.basename(line.name), Colors.File.read(path));
+    if (report.options.maybe_colors) |*colors| {
+        const path = try report.arena.dupeSentinel(u8, line.name, 0);
+        return colors.styleFor(std.fs.path.basename(line.name), Colors.File.read(path));
+    }
+
+    return null;
 }
 
 fn writeBar(report: *Report, bar: []const Cell) !void {
@@ -289,7 +292,7 @@ fn writeBar(report: *Report, bar: []const Cell) !void {
     }
 
     for (0..bar.len) |index| {
-        try report.writer.writeAll(bar[report.cellIndex(index, bar.len)].text());
+        try report.writer.writeAll(bar[directedIndex(index, bar.len, report.options.bars_on_right)].text());
     }
 
     if (report.options.dim_bars) {
@@ -300,21 +303,13 @@ fn writeBar(report: *Report, bar: []const Cell) !void {
 }
 
 fn writePercent(report: *Report, line: Line) !void {
-    const percent = math.lossyCast(u32, roundHalfToEven(@as(f32, report.shareOfRoot(line) * 100)));
+    const percent = math.lossyCast(u32, roundHalfToEven(report.shareOfRoot(line) * 100));
     var buffer: [16]u8 = undefined;
     try report.writer.print("{s:>4}", .{try mem.print(&buffer, "{d}%", .{percent})});
 }
 
-fn childIndex(report: *const Report, index: usize, count: usize) usize {
-    if (report.options.largest_first) {
-        return index;
-    }
-
-    return count - 1 - index;
-}
-
-fn cellIndex(report: *const Report, index: usize, count: usize) usize {
-    if (report.options.bars_on_right) {
+fn directedIndex(index: usize, count: usize, is_reversed: bool) usize {
+    if (is_reversed) {
         return count - 1 - index;
     }
 
@@ -550,7 +545,7 @@ fn binarySuffix(base: u64) []const u8 {
     return "";
 }
 
-fn roundHalfToEven(value: anytype) @TypeOf(value) {
+fn roundHalfToEven(value: f64) f64 {
     const floor = @floor(value);
     const fraction = value - floor;
 

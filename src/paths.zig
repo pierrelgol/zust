@@ -32,6 +32,12 @@ pub fn normalize(arena: mem.Allocator, path: []const u8) ![:0]const u8 {
     return arena.dupeSentinel(u8, normalized.items, 0);
 }
 
+pub fn resolveLinks(arena: mem.Allocator, path: []const u8) !?[]const u8 {
+    var buffer: [std.c.PATH_MAX]u8 = undefined;
+    const real_path = std.c.realpath(try arena.dupeSentinel(u8, path, 0), &buffer) orelse return null;
+    return try arena.dupe(u8, mem.sliceTo(real_path, 0));
+}
+
 pub fn order(left: []const u8, right: []const u8) math.Order {
     const difference = mem.findDiff(u8, left, right) orelse return .eq;
 
