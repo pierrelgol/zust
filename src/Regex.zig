@@ -778,11 +778,14 @@ const Parser = struct {
             return error.RegexTooLarge;
         }
 
+        parser.skipIgnored();
         const is_negated = parser.takeIf('^');
+        parser.skipIgnored();
         var items: std.ArrayList(Class.Item) = .empty;
 
         while (parser.takeIf('-')) {
             try items.append(parser.arena, literalItem('-'));
+            parser.skipIgnored();
         }
 
         if (items.items.len == 0 and parser.takeIf(']')) {
@@ -790,6 +793,7 @@ const Parser = struct {
         }
 
         while (true) {
+            parser.skipIgnored();
             const remaining = parser.pattern[parser.index..];
 
             for ([_][]const u8{ "&&", "--", "~~" }) |operator| {
@@ -825,6 +829,7 @@ const Parser = struct {
     }
 
     fn parseRange(parser: *Parser, first: Class.Item) Error!Class.Item {
+        parser.skipIgnored();
         const remaining = parser.pattern[parser.index..];
 
         if (first != .range or remaining.len < 2 or remaining[0] != '-' or remaining[1] == ']' or remaining[1] == '-') {
@@ -832,6 +837,7 @@ const Parser = struct {
         }
 
         parser.index += 1;
+        parser.skipIgnored();
         const last = try parser.classItem(parser.take() orelse return error.InvalidRegex);
 
         if (last != .range or last.range[0] < first.range[0]) {
@@ -964,6 +970,8 @@ test "patterns match like the regex crate" {
     try expectMatch(true, "[]a]", "]");
     try expectMatch(true, "[a-]", "-");
     try expectMatch(false, "[--A-Z]", ".");
+    try expectMatch(false, "(?x)[ a - c ]", " ");
+    try expectMatch(true, "(?x)[ a - c ]", "b");
     try expectMatch(true, "[]-]", "-");
     try expectMatch(true, "\\<cat\\>", "a cat sat");
     try expectMatch(false, "\\<cat\\>", "concatenate");
