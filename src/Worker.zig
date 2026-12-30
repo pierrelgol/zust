@@ -356,9 +356,16 @@ fn visit(worker: *Worker, descriptor: std.c.fd_t, directory: *Node, listed_entry
         }
     }
 
+    const is_filtered_out = options.filter.isActive() and !try worker.passesFilter(directory, entry);
+    const is_hidden_link = is_filtered_out and entry.kind == .symbolic_link and options.filter.hasPatterns();
+
+    if (is_hidden_link and options.selection != .files) {
+        return 0;
+    }
+
     const refers_to = referredKind(descriptor, entry, options);
 
-    if (options.filter.isActive() and !try worker.passesFilter(directory, entry)) {
+    if (is_filtered_out) {
         if (refers_to == .file) {
             return 0;
         }
