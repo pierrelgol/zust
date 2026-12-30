@@ -1,13 +1,14 @@
 .{
     .name = .zust,
-    .version = "0.0.0",
+    .version = "0.1.0",
     .fingerprint = 0x2486aa4ff8ea6b60,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{
-    },
+    .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
+        "LICENSE",
+        "README.md",
     },
 }
