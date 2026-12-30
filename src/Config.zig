@@ -435,7 +435,20 @@ test "invalid settings are rejected" {
     var arena_allocator: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_allocator.deinit();
 
-    for ([_][]const u8{ "depth", "depth = ", "depth = \"3\"", "dim = 1", "dim = +true", "collapse = [\"a\"", "min-size = \"a", "dim = true false", "depth = 03", "dim = true\ndim = true" }) |text| {
+    const texts = [_][]const u8{
+        "depth",
+        "depth = ",
+        "depth = \"3\"",
+        "dim = 1",
+        "dim = +true",
+        "collapse = [\"a\"",
+        "min-size = \"a",
+        "dim = true false",
+        "depth = 03",
+        "dim = true\ndim = true",
+    };
+
+    for (texts) |text| {
         try std.testing.expectError(error.InvalidConfig, parse(arena_allocator.allocator(), text));
     }
 }

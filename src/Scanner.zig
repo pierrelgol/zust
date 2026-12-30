@@ -63,6 +63,8 @@ const Listed = struct { directory: *Node, parent: *Node };
 
 const maximum_label_distance = 10;
 
+pub const total_identity: Identity = .{ .device = 0, .inode = 0 };
+
 pub fn scan(
     arena: mem.Allocator,
     io: Io,
@@ -80,11 +82,11 @@ pub fn scan(
         .maybe_first_child = null,
         .maybe_next_sibling = null,
         .name = Line.total_name,
-        .inode = 0,
+        .inode = total_identity.inode,
         .size = .init(0),
         .unfinished = .init(1),
         .depth = 0,
-        .device = 0,
+        .device = total_identity.device,
         .descriptor = std.c.AT.FDCWD,
         .child_count = .init(0),
         .refers_to = .directory,

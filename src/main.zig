@@ -56,8 +56,9 @@ pub fn main(init: process.Init) !void {
 
     const maybe_terminal = findTerminalSize();
     var missing: Args.StringList = .empty;
-    const roots = try Root.find(arena, try findPaths(arena, io, args), args.measure(), &missing);
-    const options: ScanOptions = try .init(arena, io, args, roots, maximumLines(args, maybe_terminal));
+    const given_paths = try findPaths(arena, io, args);
+    const roots = try Root.find(arena, given_paths, args.measure(), &missing);
+    const options: ScanOptions = try .init(arena, io, args, given_paths, roots, maximumLines(args, maybe_terminal));
     const progress = std.Progress.start(io, .{
         .root_name = "Scanning directories",
         .estimated_total_items = roots.len,

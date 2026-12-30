@@ -2,13 +2,15 @@ const std = @import("std");
 const math = std.math;
 const mem = std.mem;
 
+const UnicodeTables = @import("UnicodeTables.zig");
+
 const Regex = @This();
 
 instructions: []const Instruction,
 suffix: []const Class,
 required_bytes: []const u8,
 
-pub const Error = error{ InvalidRegex, UnsupportedRegex, RegexTooLarge, OutOfMemory };
+pub const Error = error{ InvalidRegex, RegexTooLarge, OutOfMemory };
 
 pub const Scratch = struct {
     current: std.ArrayList(u32),
@@ -90,11 +92,11 @@ const maximum_states_size = 4 * 1024 * 1024;
 fn previousKind(maybe_previous: ?u21) u8 {
     const previous = maybe_previous orelse return 0;
 
-    if (previous == '\n') {
-        return 1;
-    }
-
-    return @as(u8, 2) + @intFromBool(isWord(previous));
+    return switch (previous) {
+        '\n' => 1,
+        '\r' => 2,
+        else => @as(u8, 3) + @intFromBool(isWord(previous, true)) + @intFromBool(isWord(previous, false)),
+    };
 }
 
 const Instruction = union(enum) {
@@ -105,17 +107,24 @@ const Instruction = union(enum) {
     match,
 };
 
-const Assertion = enum {
-    text_start,
-    text_end,
-    line_start,
-    line_end,
-    word_boundary,
-    no_word_boundary,
-    word_start,
-    word_end,
-    not_after_word,
-    not_before_word,
+const Assertion = struct {
+    kind: Kind,
+    is_unicode: bool,
+
+    const Kind = enum {
+        text_start,
+        text_end,
+        line_start,
+        line_end,
+        carriage_line_start,
+        carriage_line_end,
+        word_boundary,
+        no_word_boundary,
+        word_start,
+        word_end,
+        not_after_word,
+        not_before_word,
+    };
 };
 
 const Position = struct {
@@ -123,14 +132,20 @@ const Position = struct {
     maybe_next: ?u21,
 
     fn satisfies(position: Position, assertion: Assertion) bool {
-        const is_after_word = isWord(position.maybe_previous);
-        const is_before_word = isWord(position.maybe_next);
+        const maybe_previous = position.maybe_previous;
+        const maybe_next = position.maybe_next;
+        const is_after_word = isWord(maybe_previous, assertion.is_unicode);
+        const is_before_word = isWord(maybe_next, assertion.is_unicode);
 
-        return switch (assertion) {
-            .text_start => position.maybe_previous == null,
-            .text_end => position.maybe_next == null,
-            .line_start => position.maybe_previous == null or position.maybe_previous == '\n',
-            .line_end => position.maybe_next == null or position.maybe_next == '\n',
+        return switch (assertion.kind) {
+            .text_start => maybe_previous == null,
+            .text_end => maybe_next == null,
+            .line_start => maybe_previous == null or maybe_previous == '\n',
+            .line_end => maybe_next == null or maybe_next == '\n',
+            .carriage_line_start => maybe_previous == null or maybe_previous == '\n' or
+                (maybe_previous == '\r' and maybe_next != '\n'),
+            .carriage_line_end => maybe_next == null or maybe_next == '\r' or
+                (maybe_next == '\n' and maybe_previous != '\r'),
             .word_boundary => is_after_word != is_before_word,
             .no_word_boundary => is_after_word == is_before_word,
             .word_start => !is_after_word and is_before_word,
@@ -144,11 +159,14 @@ const Position = struct {
 const Class = struct {
     items: []const Item,
     is_negated: bool,
-    ignores_case: bool,
+    folding: Folding,
+
+    const Folding = enum { none, ascii, unicode };
 
     const Item = union(enum) {
         range: struct { u21, u21 },
         kind: struct { Kind, bool },
+        table: []const UnicodeTables.Range,
         nested: *const Class,
         combination: Combination,
     };
@@ -175,7 +193,7 @@ const Class = struct {
     const Kind = enum { digit, space, word };
 
     fn onlyByte(class: *const Class) ?u8 {
-        if (class.items.len != 1 or class.is_negated or class.ignores_case or class.items[0] != .range) {
+        if (class.items.len != 1 or class.is_negated or class.folding != .none or class.items[0] != .range) {
             return null;
         }
 
@@ -189,14 +207,24 @@ const Class = struct {
     }
 
     fn contains(class: *const Class, codepoint: u21) bool {
-        var is_member = class.containsExactly(codepoint);
+        const is_member = class.containsExactly(codepoint) or class.containsOtherCase(codepoint);
+        return is_member != class.is_negated;
+    }
 
-        if (class.ignores_case and !is_member) {
-            is_member = class.containsExactly(@intCast(towlower(codepoint))) or
-                class.containsExactly(@intCast(towupper(codepoint)));
+    fn containsOtherCase(class: *const Class, codepoint: u21) bool {
+        if (class.folding == .none or (class.folding == .ascii and codepoint >= ascii_count)) {
+            return false;
         }
 
-        return is_member != class.is_negated;
+        for (UnicodeTables.findCasePairs(codepoint)) |pair| {
+            const is_allowed = class.folding == .unicode or pair[1] < ascii_count;
+
+            if (is_allowed and class.containsExactly(pair[1])) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     fn containsExactly(class: *const Class, codepoint: u21) bool {
@@ -204,6 +232,7 @@ const Class = struct {
             const is_member = switch (item) {
                 .range => |range| codepoint >= range[0] and codepoint <= range[1],
                 .kind => |kind| isOfKind(codepoint, kind[0]) != kind[1],
+                .table => |table| UnicodeTables.contains(table, codepoint),
                 .nested => |nested| nested.contains(codepoint),
                 .combination => |combination| combination.contains(codepoint),
             };
@@ -237,24 +266,22 @@ const Flags = struct {
     is_multiline: bool,
     dot_matches_newline: bool,
     ignores_whitespace: bool,
+    is_unicode: bool,
+    allows_carriage_return: bool,
 
     const default: Flags = .{
         .ignores_case = false,
         .is_multiline = false,
         .dot_matches_newline = false,
         .ignores_whitespace = false,
+        .is_unicode = true,
+        .allows_carriage_return = false,
     };
 };
 
 const maximum_instruction_count = 200_000;
 const maximum_nesting = 200;
 const maximum_expression_depth = 1000;
-
-extern "c" fn iswalnum(c_uint) c_int;
-extern "c" fn iswalpha(c_uint) c_int;
-extern "c" fn wcwidth(c_int) c_int;
-extern "c" fn towlower(c_uint) c_uint;
-extern "c" fn towupper(c_uint) c_uint;
 
 pub fn compile(arena: mem.Allocator, pattern: []const u8) Error!Regex {
     if (!std.unicode.utf8ValidateSlice(pattern)) {
@@ -272,7 +299,11 @@ pub fn compile(arena: mem.Allocator, pattern: []const u8) Error!Regex {
     try compiler.emitExpression(expression);
     _ = try compiler.emit(.match);
 
-    return .{ .instructions = compiler.instructions.items, .suffix = try findSuffix(arena, expression), .required_bytes = try findRequiredBytes(arena, expression) };
+    return .{
+        .instructions = compiler.instructions.items,
+        .suffix = try findSuffix(arena, expression),
+        .required_bytes = try findRequiredBytes(arena, expression),
+    };
 }
 
 fn findSuffix(arena: mem.Allocator, expression: Expression) Error![]const Class {
@@ -283,7 +314,7 @@ fn findSuffix(arena: mem.Allocator, expression: Expression) Error![]const Class 
     const parts = expression.sequence;
     const last = parts[parts.len - 1];
 
-    if (last != .assertion or last.assertion != .text_end) {
+    if (last != .assertion or last.assertion.kind != .text_end) {
         return &.{};
     }
 
@@ -458,39 +489,30 @@ fn follow(regex: *const Regex, allocator: mem.Allocator, scratch: *Scratch, star
     return false;
 }
 
-fn isWord(maybe_codepoint: ?u21) bool {
+fn isWord(maybe_codepoint: ?u21, is_unicode: bool) bool {
     const codepoint = maybe_codepoint orelse return false;
-    return isOfKind(codepoint, .word);
+    return (is_unicode or codepoint < ascii_count) and isOfKind(codepoint, .word);
 }
 
 fn isOfKind(codepoint: u21, kind: Class.Kind) bool {
+    if (codepoint < ascii_count) {
+        const byte: u8 = @intCast(codepoint);
+
+        return switch (kind) {
+            .digit => std.ascii.isDigit(byte),
+            .word => byte == '_' or std.ascii.isAlphanumeric(byte),
+            .space => std.ascii.isWhitespace(byte),
+        };
+    }
+
     return switch (kind) {
-        .digit => isDigit(codepoint),
-        .word => codepoint == '_' or iswalnum(codepoint) != 0 or isDigit(codepoint) or isCombiningMark(codepoint),
+        .digit => UnicodeTables.contains(&UnicodeTables.decimal_ranges, codepoint),
+        .word => UnicodeTables.contains(&UnicodeTables.word_ranges, codepoint),
         .space => switch (codepoint) {
-            ' ', '\t'...'\r', 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
+            0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
             else => false,
         },
     };
-}
-
-fn isDigit(codepoint: u21) bool {
-    if (codepoint < ascii_count) {
-        return codepoint >= '0' and codepoint <= '9';
-    }
-
-    for (digit_zeros) |zero| {
-        if (codepoint >= zero and codepoint - zero < 10) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-fn isCombiningMark(codepoint: u21) bool {
-    const is_format_control = codepoint == 0x200B or (codepoint >= 0x200E and codepoint <= 0x206F);
-    return codepoint > 127 and !is_format_control and wcwidth(codepoint) == 0;
 }
 
 fn takeCodepoint(remaining: *[]const u8) u21 {
@@ -689,9 +711,7 @@ const Parser = struct {
             else => {},
         }
 
-        const length = mem.findScalar(u8, parser.pattern[parser.index..], '}') orelse return error.InvalidRegex;
-        const bounds = parser.pattern[parser.index..][0..length];
-        parser.index += length + 1;
+        const bounds = try parser.takeBraced();
 
         const minimum_text, const maximum_text = mem.cutScalar(u8, bounds, ',') orelse {
             const count = try parseCount(bounds);
@@ -734,40 +754,70 @@ const Parser = struct {
 
         return switch (codepoint) {
             '(' => parser.parseGroup(),
-            '[' => .{ .class = try parser.parseClass() },
+            '[' => .{ .class = try parser.checkClass(try parser.parseClass()) },
             '\\' => parser.parseEscape(),
-            '.' => .{ .class = try parser.dotClass() },
-            '^' => .{ .assertion = parser.lineAssertion(.text_start, .line_start) },
-            '$' => .{ .assertion = parser.lineAssertion(.text_end, .line_end) },
+            '.' => .{ .class = try parser.checkClass(try parser.dotClass()) },
+            '^' => parser.lineAssertion(.text_start, .line_start, .carriage_line_start),
+            '$' => parser.lineAssertion(.text_end, .line_end, .carriage_line_end),
             '*', '+', '?', '{' => error.InvalidRegex,
             else => .{ .class = try parser.literalClass(codepoint) },
         };
     }
 
-    fn lineAssertion(parser: *const Parser, whole: Assertion, line: Assertion) Assertion {
-        if (parser.flags.is_multiline) {
-            return line;
-        }
-
-        return whole;
+    fn assertionOf(parser: *const Parser, kind: Assertion.Kind) Expression {
+        return .{ .assertion = .{ .kind = kind, .is_unicode = parser.flags.is_unicode } };
     }
 
-    fn dotClass(parser: *const Parser) Error!Class {
-        var class = try parser.literalClass('\n');
-        class.is_negated = true;
-        class.ignores_case = false;
+    fn lineAssertion(parser: *const Parser, whole: Assertion.Kind, line: Assertion.Kind, carriage_line: Assertion.Kind) Expression {
+        if (!parser.flags.is_multiline) {
+            return parser.assertionOf(whole);
+        }
 
-        if (parser.flags.dot_matches_newline) {
-            class.items = &.{};
+        if (parser.flags.allows_carriage_return) {
+            return parser.assertionOf(carriage_line);
+        }
+
+        return parser.assertionOf(line);
+    }
+
+    fn folding(parser: *const Parser) Class.Folding {
+        if (!parser.flags.ignores_case) {
+            return .none;
+        }
+
+        if (parser.flags.is_unicode) {
+            return .unicode;
+        }
+
+        return .ascii;
+    }
+
+    fn checkClass(parser: *const Parser, class: Class) Error!Class {
+        if (!parser.flags.is_unicode and class.contains(ascii_count)) {
+            return error.InvalidRegex;
         }
 
         return class;
     }
 
+    fn dotClass(parser: *const Parser) Error!Class {
+        var items: std.ArrayList(Class.Item) = .empty;
+
+        if (!parser.flags.dot_matches_newline) {
+            try items.append(parser.arena, literalItem('\n'));
+
+            if (parser.flags.allows_carriage_return) {
+                try items.append(parser.arena, literalItem('\r'));
+            }
+        }
+
+        return .{ .items = items.items, .is_negated = true, .folding = .none };
+    }
+
     fn literalClass(parser: *const Parser, codepoint: u21) Error!Class {
         const items = try parser.arena.alloc(Class.Item, 1);
         items[0] = .{ .range = .{ codepoint, codepoint } };
-        return .{ .items = items, .is_negated = false, .ignores_case = parser.flags.ignores_case };
+        return .{ .items = items, .is_negated = false, .folding = parser.folding() };
     }
 
     fn parseGroup(parser: *Parser) Error!Expression {
@@ -784,7 +834,7 @@ const Parser = struct {
             if (parser.takeName()) |name| {
                 const addition = try parser.names.getOrPut(parser.arena, name);
 
-                if (addition.found_existing or !isGroupName(name)) {
+                if (addition.found_existing or !try parser.isGroupName(name)) {
                     return error.InvalidRegex;
                 }
             } else {
@@ -810,15 +860,18 @@ const Parser = struct {
         return expression;
     }
 
-    fn isGroupName(name: []const u8) bool {
+    fn isGroupName(parser: *const Parser, name: []const u8) Error!bool {
+        const alphabetic = try UnicodeTables.findProperty(parser.arena, "alphabetic") orelse unreachable;
+        const numeric = try UnicodeTables.findProperty(parser.arena, "n") orelse unreachable;
         var remaining = name;
 
         while (remaining.len > 0) {
             const is_first = remaining.len == name.len;
             const codepoint = takeCodepoint(&remaining);
-            const is_later_symbol = !is_first and (codepoint == '.' or codepoint == '[' or codepoint == ']' or isDigit(codepoint));
+            const is_bracket_or_dot = codepoint == '.' or codepoint == '[' or codepoint == ']';
+            const is_later_symbol = !is_first and (is_bracket_or_dot or UnicodeTables.contains(numeric, codepoint));
 
-            if (codepoint != '_' and !is_later_symbol and iswalpha(codepoint) == 0) {
+            if (codepoint != '_' and !is_later_symbol and !UnicodeTables.contains(alphabetic, codepoint)) {
                 return false;
             }
         }
@@ -858,9 +911,11 @@ const Parser = struct {
                 'm' => parser.flags.is_multiline = is_enabled,
                 's' => parser.flags.dot_matches_newline = is_enabled,
                 'x' => parser.flags.ignores_whitespace = is_enabled,
-                'u', 'U' => {},
+                'u' => parser.flags.is_unicode = is_enabled,
+                'R' => parser.flags.allows_carriage_return = is_enabled,
+                'U' => {},
                 '-' => is_enabled = false,
-                else => return error.UnsupportedRegex,
+                else => return error.InvalidRegex,
             }
 
             parser.index += 1;
@@ -872,7 +927,7 @@ const Parser = struct {
     fn parseEscape(parser: *Parser) Error!Expression {
         const codepoint = parser.peek() orelse return error.InvalidRegex;
 
-        const maybe_assertion: ?Assertion = switch (codepoint) {
+        const maybe_assertion: ?Assertion.Kind = switch (codepoint) {
             'A' => .text_start,
             'z' => .text_end,
             'b' => .word_boundary,
@@ -886,45 +941,153 @@ const Parser = struct {
             parser.index += 1;
 
             if (assertion == .word_boundary) {
-                return .{ .assertion = parser.takeWordEdge() orelse assertion };
+                return parser.assertionOf(parser.takeWordEdge() orelse assertion);
             }
 
-            return .{ .assertion = assertion };
+            return parser.assertionOf(assertion);
         }
 
+        const is_byte = mem.startsWith(u8, parser.pattern[parser.index..], "x") and !mem.startsWith(u8, parser.pattern[parser.index..], "x{");
         const items = try parser.arena.alloc(Class.Item, 1);
         items[0] = try parser.parseEscapedItem();
-        return .{ .class = .{ .items = items, .is_negated = false, .ignores_case = parser.flags.ignores_case } };
+        const class: Class = .{ .items = items, .is_negated = false, .folding = parser.folding() };
+
+        if (is_byte and !parser.flags.is_unicode and items[0].range[0] >= ascii_count) {
+            return error.InvalidRegex;
+        }
+
+        return .{ .class = class };
     }
 
-    fn takeWordEdge(parser: *Parser) ?Assertion {
-        const edges = [_]struct { []const u8, Assertion }{
-            .{ "{start}", .word_start },
-            .{ "{end}", .word_end },
-            .{ "{start-half}", .not_after_word },
-            .{ "{end-half}", .not_before_word },
-        };
+    fn takeWordEdge(parser: *Parser) ?Assertion.Kind {
+        const edges: std.StaticStringMap(Assertion.Kind) = .initComptime(.{
+            .{ "start", .word_start },
+            .{ "end", .word_end },
+            .{ "start-half", .not_after_word },
+            .{ "end-half", .not_before_word },
+        });
 
-        for (edges) |edge| {
-            if (mem.startsWith(u8, parser.pattern[parser.index..], edge[0])) {
-                parser.index += edge[0].len;
-                return edge[1];
+        const start = parser.index;
+
+        if (parser.takeIf('{')) {
+            const name = parser.takeBraced() catch "";
+
+            if (edges.get(name)) |edge| {
+                return edge;
             }
         }
 
+        parser.index = start;
         return null;
+    }
+
+    fn takeBraced(parser: *Parser) Error![]const u8 {
+        var text: std.ArrayList(u8) = .empty;
+
+        while (true) {
+            parser.skipIgnored();
+            const start = parser.index;
+            const codepoint = parser.take() orelse return error.InvalidRegex;
+
+            if (codepoint == '}') {
+                return text.items;
+            }
+
+            try text.appendSlice(parser.arena, parser.pattern[start..parser.index]);
+        }
+    }
+
+    fn kindItem(parser: *const Parser, kind: Class.Kind, is_negated: bool) Error!Class.Item {
+        if (parser.flags.is_unicode) {
+            return .{ .kind = .{ kind, is_negated } };
+        }
+
+        if (is_negated) {
+            return error.InvalidRegex;
+        }
+
+        const nested = try parser.arena.create(Class);
+        nested.* = .{ .items = named_classes.get(@tagName(kind)) orelse unreachable, .is_negated = false, .folding = .none };
+        return .{ .nested = nested };
+    }
+
+    fn parseProperty(parser: *Parser, is_uppercase: bool) Error!Class.Item {
+        if (!parser.flags.is_unicode) {
+            return error.InvalidRegex;
+        }
+
+        parser.skipIgnored();
+        const start = parser.index;
+        const codepoint = parser.take() orelse return error.InvalidRegex;
+        var text = parser.pattern[start..parser.index];
+
+        if (codepoint == '{') {
+            text = try parser.takeBraced();
+        }
+
+        const is_unequal = mem.find(u8, text, "!=") != null;
+        const name = try parser.findPropertyName(text);
+        const table = try UnicodeTables.findProperty(parser.arena, name) orelse return error.InvalidRegex;
+        const items = try parser.arena.dupe(Class.Item, &.{.{ .table = table }});
+        const nested = try parser.arena.create(Class);
+        nested.* = .{ .items = items, .is_negated = is_uppercase != is_unequal, .folding = parser.folding() };
+        return .{ .nested = nested };
+    }
+
+    fn findPropertyName(parser: *const Parser, text: []const u8) Error![]const u8 {
+        const kinds: std.StaticStringMap([]const u8) = .initComptime(.{
+            .{ "age", "age" },
+            .{ "gc", "gc" },
+            .{ "generalcategory", "gc" },
+            .{ "gcb", "gcb" },
+            .{ "graphemeclusterbreak", "gcb" },
+            .{ "sb", "sb" },
+            .{ "sentencebreak", "sb" },
+            .{ "sc", "sc" },
+            .{ "script", "sc" },
+            .{ "scx", "scx" },
+            .{ "scriptextensions", "scx" },
+            .{ "wb", "wb" },
+            .{ "wordbreak", "wb" },
+        });
+
+        const kind_text, const value = mem.cut(u8, text, "!=") orelse
+            mem.cutScalar(u8, text, ':') orelse
+            mem.cutScalar(u8, text, '=') orelse
+            return parser.normalizeProperty(text);
+
+        const kind = kinds.get(try parser.normalizeProperty(kind_text)) orelse return error.InvalidRegex;
+        return mem.concat(parser.arena, u8, &.{ kind, "=", try parser.normalizeProperty(value) });
+    }
+
+    fn normalizeProperty(parser: *const Parser, text: []const u8) Error![]const u8 {
+        const has_prefix = std.ascii.startsWithIgnoreCase(text, "is");
+        var normalized: std.ArrayList(u8) = .empty;
+
+        for (text[2 * @as(usize, @intFromBool(has_prefix)) ..]) |byte| {
+            switch (byte) {
+                ' ', '_', '-', ascii_count...255 => {},
+                else => try normalized.append(parser.arena, std.ascii.toLower(byte)),
+            }
+        }
+
+        if (has_prefix and mem.eql(u8, normalized.items, "c")) {
+            return "isc";
+        }
+
+        return normalized.items;
     }
 
     fn parseEscapedItem(parser: *Parser) Error!Class.Item {
         const codepoint = parser.take() orelse return error.InvalidRegex;
 
         return switch (codepoint) {
-            'd' => .{ .kind = .{ .digit, false } },
-            'D' => .{ .kind = .{ .digit, true } },
-            's' => .{ .kind = .{ .space, false } },
-            'S' => .{ .kind = .{ .space, true } },
-            'w' => .{ .kind = .{ .word, false } },
-            'W' => .{ .kind = .{ .word, true } },
+            'd' => parser.kindItem(.digit, false),
+            'D' => parser.kindItem(.digit, true),
+            's' => parser.kindItem(.space, false),
+            'S' => parser.kindItem(.space, true),
+            'w' => parser.kindItem(.word, false),
+            'W' => parser.kindItem(.word, true),
             'n' => literalItem('\n'),
             't' => literalItem('\t'),
             'r' => literalItem('\r'),
@@ -934,7 +1097,8 @@ const Parser = struct {
             'x' => literalItem(try parser.parseHexadecimal(2)),
             'u' => literalItem(try parser.parseHexadecimal(4)),
             'U' => literalItem(try parser.parseHexadecimal(8)),
-            'p', 'P' => error.UnsupportedRegex,
+            'p' => parser.parseProperty(false),
+            'P' => parser.parseProperty(true),
             else => {
                 if (codepoint > 127 or std.ascii.isAlphanumeric(@intCast(codepoint))) {
                     return error.InvalidRegex;
@@ -950,20 +1114,21 @@ const Parser = struct {
     }
 
     fn parseHexadecimal(parser: *Parser, digit_count: usize) Error!u21 {
-        const remaining = parser.pattern[parser.index..];
+        parser.skipIgnored();
 
-        if (mem.cutPrefix(u8, remaining, "{")) |braced| {
-            const digits, const rest = mem.cutScalar(u8, braced, '}') orelse return error.InvalidRegex;
-            parser.index = parser.pattern.len - rest.len;
-            return parseCodepoint(digits);
+        if (parser.takeIf('{')) {
+            return parseCodepoint(try parser.takeBraced());
         }
 
-        if (remaining.len < digit_count) {
-            return error.InvalidRegex;
+        var digits: [8]u8 = undefined;
+
+        for (digits[0..digit_count]) |*digit| {
+            parser.skipIgnored();
+            const codepoint = parser.take() orelse return error.InvalidRegex;
+            digit.* = math.cast(u8, codepoint) orelse return error.InvalidRegex;
         }
 
-        parser.index += digit_count;
-        return parseCodepoint(remaining[0..digit_count]);
+        return parseCodepoint(digits[0..digit_count]);
     }
 
     fn parseCodepoint(digits: []const u8) Error!u21 {
@@ -1046,7 +1211,7 @@ const Parser = struct {
     };
 
     fn finishOperand(parser: *Parser, maybe_pending: ?PendingOperation, items: []const Class.Item) Error!Class {
-        const operand: Class = .{ .items = items, .is_negated = false, .ignores_case = parser.flags.ignores_case };
+        const operand: Class = .{ .items = items, .is_negated = false, .folding = parser.folding() };
         const pending = maybe_pending orelse return operand;
         const sides = try parser.arena.dupe(Class, &.{ pending.left, operand });
         const combined = try parser.arena.dupe(Class.Item, &.{.{ .combination = .{
@@ -1054,7 +1219,7 @@ const Parser = struct {
             .left = &sides[0],
             .right = &sides[1],
         } }});
-        return .{ .items = combined, .is_negated = false, .ignores_case = false };
+        return .{ .items = combined, .is_negated = false, .folding = .none };
     }
 
     fn takeOperator(parser: *Parser) ?Class.Operator {
@@ -1076,7 +1241,18 @@ const Parser = struct {
 
     fn classItem(parser: *Parser, codepoint: u21) Error!Class.Item {
         if (codepoint == '\\') {
-            return parser.parseEscapedItem();
+            const item = try parser.parseEscapedItem();
+            const byte = parser.pattern[parser.index - 1];
+
+            if (byte == '<' or byte == '>') {
+                return error.InvalidRegex;
+            }
+
+            return item;
+        }
+
+        if (!parser.flags.is_unicode and codepoint >= ascii_count) {
+            return error.InvalidRegex;
         }
 
         return literalItem(codepoint);
@@ -1108,7 +1284,7 @@ const Parser = struct {
     fn parseNestedClass(parser: *Parser) Error!Class.Item {
         const nested = try parser.arena.create(Class);
 
-        nested.* = parser.takeNamedClass() orelse try parser.parseClass();
+        nested.* = try parser.checkClass(parser.takeNamedClass() orelse try parser.parseClass());
         return .{ .nested = nested };
     }
 
@@ -1118,7 +1294,7 @@ const Parser = struct {
         const name, const rest = mem.cut(u8, mem.cutPrefix(u8, after_colon, "^") orelse after_colon, ":]") orelse return null;
         const items = named_classes.get(name) orelse return null;
         parser.index = parser.pattern.len - rest.len;
-        return .{ .items = items, .is_negated = is_negated, .ignores_case = parser.flags.ignores_case };
+        return .{ .items = items, .is_negated = is_negated, .folding = parser.folding() };
     }
 
     fn skipIgnored(parser: *Parser) void {
@@ -1166,17 +1342,6 @@ const Parser = struct {
         _ = parser.take();
         return true;
     }
-};
-
-const digit_zeros = [_]u21{
-    0x660,   0x6F0,   0x7C0,   0x966,   0x9E6,   0xA66,   0xAE6,   0xB66,   0xBE6,   0xC66,
-    0xCE6,   0xD66,   0xDE6,   0xE50,   0xED0,   0xF20,   0x1040,  0x1090,  0x17E0,  0x1810,
-    0x1946,  0x19D0,  0x1A80,  0x1A90,  0x1B50,  0x1BB0,  0x1C40,  0x1C50,  0xA620,  0xA8D0,
-    0xA900,  0xA9D0,  0xA9F0,  0xAA50,  0xABF0,  0xFF10,  0x104A0, 0x10D30, 0x10D40, 0x11066,
-    0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0, 0x11650, 0x116C0, 0x116D0, 0x116DA,
-    0x11730, 0x118E0, 0x11950, 0x11BF0, 0x11C50, 0x11D50, 0x11DA0, 0x11F50, 0x16130, 0x16A60,
-    0x16AC0, 0x16B50, 0x16D70, 0x1CCF0, 0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140,
-    0x1E2F0, 0x1E4F0, 0x1E5F1, 0x1E950, 0x1FBF0,
 };
 
 const named_classes: std.StaticStringMap([]const Class.Item) = .initComptime(.{
@@ -1251,6 +1416,15 @@ test "patterns match like the regex crate" {
     try expectMatch(true, "\\d", "٣");
     try expectMatch(true, "é.\\.py$", "aéb.py");
     try expectMatch(false, "é.\\.py$", "é.py");
+    try expectMatch(true, "^\\p{Greek}+$", "αβγ");
+    try expectMatch(false, "^\\p{Greek}+$", "abc");
+    try expectMatch(true, "^\\pL\\P{L}$", "é1");
+    try expectMatch(true, "^\\p{gc!=Lu}[^\\p{Script: Latin}]$", "aя");
+    try expectMatch(true, "(?i)^\\p{Lu}k$", "a\u{212A}");
+    try expectMatch(false, "(?i-u)^k$", "\u{212A}");
+    try expectMatch(false, "(?-u)^\\w$", "é");
+    try expectMatch(true, "(?Rm)^b$", "a\r\nb\r\nc");
+    try expectMatch(true, "(?x)\\x 6 1 \\p{ L u }", "aB");
 }
 
 test "invalid patterns are rejected" {
@@ -1259,11 +1433,33 @@ test "invalid patterns are rejected" {
 
     const arena = arena_allocator.allocator();
 
-    for ([_][]const u8{ "(", ")", "[", "[a", "*a", "a{2,1}", "a{x}", "\\q", "[z-a]", "(?P<>a)", "\\", "(?)", "(?ii)", "(?i-)", "a{+1}", "(?P<n>a)(?P<n>b)" }) |pattern| {
+    const patterns = [_][]const u8{
+        "(",
+        ")",
+        "[",
+        "[a",
+        "*a",
+        "a{2,1}",
+        "a{x}",
+        "\\q",
+        "[z-a]",
+        "(?P<>a)",
+        "\\",
+        "(?)",
+        "(?ii)",
+        "(?i-)",
+        "a{+1}",
+        "(?P<n>a)(?P<n>b)",
+        "\\p{Klingon}",
+        "\\p{L",
+        "(?-u).",
+        "(?-u)\\W",
+    };
+
+    for (patterns) |pattern| {
         try std.testing.expectError(error.InvalidRegex, compile(arena, pattern));
     }
 
-    try std.testing.expectError(error.UnsupportedRegex, compile(arena, "\\pL"));
     try std.testing.expectError(error.RegexTooLarge, compile(arena, "a" ++ &@as([20_000]u8, @splat('*'))));
     try std.testing.expectError(error.RegexTooLarge, compile(arena, "((a{999}){999}){999}"));
 }

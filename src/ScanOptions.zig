@@ -60,7 +60,7 @@ const Ignored = struct {
 
 const data_volume = "/System/Volumes/Data";
 
-pub fn init(arena: mem.Allocator, io: Io, args: Args, roots: []const Root, maximum_lines: usize) !ScanOptions {
+pub fn init(arena: mem.Allocator, io: Io, args: Args, given_paths: []const []const u8, roots: []const Root, maximum_lines: usize) !ScanOptions {
     var maybe_allowed_devices: ?Scanner.DeviceSet = null;
 
     if (args.limit_filesystem) {
@@ -92,7 +92,7 @@ pub fn init(arena: mem.Allocator, io: Io, args: Args, roots: []const Root, maxim
         .ignored_names = ignored.names,
         .ignored_paths = ignored.paths,
         .ignored_roots = ignored.roots,
-        .collapsed_names = try findCollapsed(arena, args, roots),
+        .collapsed_names = try findCollapsed(arena, args, given_paths, roots),
         .firmlink_targets = try findFirmlinkTargets(arena, io, roots),
         .mounts = try Mounts.read(arena, io, roots),
     };
@@ -185,16 +185,47 @@ fn findIgnored(arena: mem.Allocator, args: Args, roots: []const Root) !Ignored {
     return ignored;
 }
 
-fn findCollapsed(arena: mem.Allocator, args: Args, roots: []const Root) !Scanner.Names {
+fn findCollapsed(arena: mem.Allocator, args: Args, given_paths: []const []const u8, roots: []const Root) !Scanner.Names {
     var names: Scanner.Names = .empty;
 
     for (args.collapse.items) |collapsed_path| {
-        for (roots) |root| {
-            try addName(arena, &names, try std.fs.path.resolvePosix(arena, &.{ root.real_path, collapsed_path }));
+        for (given_paths) |given_path| {
+            const path = try joinPaths(arena, given_path, collapsed_path);
+
+            for (roots) |root| {
+                const relative_path = paths.cutDirectory(path, root.entry.name) orelse continue;
+
+                if (relative_path.len == 0 and roots.len > 1) {
+                    const root_names = try names.getOrPutValue(arena, Scanner.total_identity, .empty);
+                    try root_names.value_ptr.put(arena, root.entry.name, {});
+                } else if (relative_path.len > 0 and !hasParentComponent(relative_path)) {
+                    try addName(arena, &names, try std.fs.path.join(arena, &.{ root.real_path, relative_path }));
+                }
+            }
         }
     }
 
     return names;
+}
+
+fn joinPaths(arena: mem.Allocator, directory: []const u8, path: []const u8) ![]const u8 {
+    if (std.fs.path.isAbsolute(path)) {
+        return paths.normalize(arena, path);
+    }
+
+    return paths.normalize(arena, try std.fs.path.join(arena, &.{ directory, path }));
+}
+
+fn hasParentComponent(path: []const u8) bool {
+    var components = mem.tokenizeScalar(u8, path, '/');
+
+    while (components.next()) |component| {
+        if (mem.eql(u8, component, "..")) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 fn addName(arena: mem.Allocator, names: *Scanner.Names, path: []const u8) !void {

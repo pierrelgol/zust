@@ -92,11 +92,11 @@ the files with several hard links.
 
 - One thread per core by default.
 - Warnings and errors are worded differently.
-- Regexes do not support Unicode classes such as `\p{Greek}`. They are rejected with an error.
-- With `-L -s`, a link that leads back to one of its parents is not followed again.
+- With `-L`, dust keeps going round links that lead back to one of their parents and may not
+  finish. zust skips those links.
 - When dust picks a random order, for example for the same file given in two paths, zust
   always picks the same one.
 
 ## License
 
-MIT
+MIT. The Unicode tables in `src/unicode` have [their own license](src/unicode/LICENSE).

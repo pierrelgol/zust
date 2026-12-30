@@ -3,8 +3,17 @@ const math = std.math;
 const mem = std.mem;
 
 pub fn contains(directory: []const u8, path: []const u8) bool {
-    const remainder = mem.cutPrefix(u8, path, directory) orelse return false;
-    return remainder.len == 0 or remainder[0] == '/' or mem.endsWith(u8, directory, "/");
+    return cutDirectory(path, directory) != null;
+}
+
+pub fn cutDirectory(path: []const u8, directory: []const u8) ?[]const u8 {
+    const remainder = mem.cutPrefix(u8, path, directory) orelse return null;
+
+    if (remainder.len == 0 or remainder[0] == '/' or mem.endsWith(u8, directory, "/")) {
+        return mem.trimStart(u8, remainder, "/");
+    }
+
+    return null;
 }
 
 pub fn normalize(arena: mem.Allocator, path: []const u8) ![:0]const u8 {
