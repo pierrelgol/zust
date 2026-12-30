@@ -18,7 +18,11 @@ and prints the same output, in less time. It runs on macOS and Linux.
 
 ## Install
 
-    brew install pierrelgol/tap/zust
+    brew tap pierrelgol/tap
+    brew trust --formula pierrelgol/tap/zust
+    brew install zust
+
+Homebrew 7 asks for the `trust` line before it installs from a tap that is not its own.
 
 ## Build
 
